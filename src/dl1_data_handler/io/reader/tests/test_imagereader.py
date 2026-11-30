@@ -1,5 +1,8 @@
+import shutil
+
 import numpy as np
 import pytest
+import tables
 from traitlets import TraitError
 from traitlets.config.loader import Config
 
@@ -109,29 +112,51 @@ def test_empty_input_url_signal():
         DLImageReader(input_url_signal=[])
 
 
-def test_stereo_signal_background_sharing_event_ids(dl1_gamma_file, tmp_path):
-    """Signal and background events sharing (obs_id, event_id) stay separate in stereo mode."""
-    import shutil
+PROTON_PRIMARY_ID = 101
 
-    background_file = tmp_path / "background.dl1.h5"
-    shutil.copy(dl1_gamma_file, background_file)
-    config = Config(
+
+def _copy_as_background(dl1_file, output_file, primary_id=PROTON_PRIMARY_ID):
+    """Copy a DL1 file and overwrite its particle type to mimic a background file."""
+    shutil.copy(dl1_file, output_file)
+    with tables.open_file(output_file, mode="r+") as h5_file:
+        shower_table = h5_file.root.simulation.event.subarray.shower
+        shower_table.modify_column(
+            colname="true_shower_primary_id",
+            column=np.full(shower_table.nrows, primary_id),
+        )
+    return output_file
+
+
+@pytest.fixture
+def stereo_config():
+    return Config(
         {
             "DLImageReader": {
                 "mode": "stereo",
-                "min_telescopes": 1,
-                "allowed_tels": [4],
+                # FlashCam telescopes with events after the quality selection
+                "allowed_tels": [9, 29],
             }
         }
     )
-    signal_only = DLImageReader(input_url_signal=[dl1_gamma_file], config=config)
+
+
+def test_stereo_signal_background_sharing_event_ids(
+    dl1_gamma_file, tmp_path, stereo_config
+):
+    """Signal and background events sharing (obs_id, event_id) stay separate in stereo mode."""
+    # The copied file mimics a proton file sharing all run numbers and event IDs
+    background_file = _copy_as_background(
+        dl1_gamma_file, tmp_path / "background.dl1.h5"
+    )
+    signal_only = DLImageReader(input_url_signal=[dl1_gamma_file], config=stereo_config)
     reader = DLImageReader(
         input_url_signal=[dl1_gamma_file],
         input_url_background=[background_file],
-        config=config,
+        config=stereo_config,
     )
     # Every event of the copied file must be counted as its own example
     n_events = signal_only.get_n_events()
+    assert n_events > 0  # nosec
     assert reader.get_n_events() == 2 * n_events  # nosec
     assert reader.n_signal_events == n_events  # nosec
     assert reader.n_bkg_events == n_events  # nosec
@@ -140,3 +165,25 @@ def test_stereo_signal_background_sharing_event_ids(dl1_gamma_file, tmp_path):
         batch = reader.generate_stereo_batch([idx])
         assert len(np.unique(batch["file_index"])) == 1  # nosec
         assert len(np.unique(batch["true_shower_primary_class"])) == 1  # nosec
+        assert len(np.unique(batch["true_shower_primary_id"])) == 1  # nosec
+
+
+def test_same_particle_type_for_signal_and_background(
+    dl1_gamma_file, tmp_path, stereo_config
+):
+    """A ValueError is raised if signal and background share the same particle type."""
+    background_file = tmp_path / "background.dl1.h5"
+    shutil.copy(dl1_gamma_file, background_file)
+    with pytest.raises(ValueError, match="share the particle type"):
+        DLImageReader(
+            input_url_signal=[dl1_gamma_file],
+            input_url_background=[background_file],
+            config=stereo_config,
+        )
+
+
+def test_stereo_with_single_telescope(dl1_gamma_file):
+    """A ValueError is raised if only one telescope is selected in stereo mode."""
+    config = Config({"DLImageReader": {"mode": "stereo", "allowed_tels": [4]}})
+    with pytest.raises(ValueError, match="at least two selected telescopes"):
+        DLImageReader(input_url_signal=[dl1_gamma_file], config=config)
