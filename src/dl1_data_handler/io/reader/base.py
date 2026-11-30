@@ -362,6 +362,15 @@ class DLDataReader(Component):
                 "types using the 'DLFeatureVectorReader' subclass. Beforehand, the feature vectors have to be appended "
                 "to the DL1 data files using '$ ctlearn-predict-model --dl1-features ...'."
             )
+        # Check that at least two telescopes are selected in stereo mode
+        n_selected_tels = sum(
+            len(tel_ids) for tel_ids in self.selected_telescopes.values()
+        )
+        if self.mode == "stereo" and n_selected_tels < 2:
+            raise ValueError(
+                f"Stereo mode requires at least two selected telescopes (currently: '{n_selected_tels}'). "
+                "Please select more telescopes or use the mono mode."
+            )
         # Check that all files have compatible SubarrayDescriptions
         if self.subarray_check != "disabled":
             for filename in list(self.files):
@@ -500,6 +509,10 @@ class DLDataReader(Component):
         elif self.mode == "stereo":
             self._construct_stereo_example_identifiers()
 
+        # Check that the signal and background populations have different particle types
+        if self.process_type == ProcessType.Simulation and self.input_url_background:
+            self._check_signal_background_particle_types()
+
         # Handling the class weights calculation.
         # Scaling by total/2 helps keep the loss to a similar magnitude.
         # The sum of the weights of all examples stays the same.
@@ -511,6 +524,28 @@ class DLDataReader(Component):
                     0: (1.0 / self.n_bkg_events) * (self.get_n_events() / 2.0),
                     1: (1.0 / self.n_signal_events) * (self.get_n_events() / 2.0),
                 }
+
+    def _check_signal_background_particle_types(self):
+        """
+        Check that the signal and background populations have different particle types.
+
+        Raises
+        ------
+        ValueError
+            If the same particle type (``true_shower_primary_id``) is present in the
+            signal and the background input files.
+        """
+        is_signal = self.example_identifiers["true_shower_primary_class"] == 1
+        primary_ids = self.example_identifiers["true_shower_primary_id"]
+        shared_primary_ids = np.intersect1d(
+            np.unique(primary_ids[is_signal]), np.unique(primary_ids[~is_signal])
+        )
+        if len(shared_primary_ids) > 0:
+            raise ValueError(
+                f"The signal and background input files share the particle type(s) "
+                f"'{shared_primary_ids.tolist()}' (true_shower_primary_id). Please provide "
+                "different particle types for the signal and background populations."
+            )
 
     def _get_camera_type(self, tel_type):
         """Extract the camera type from the telescope type string."""
