@@ -9,6 +9,14 @@ from ctapipe.utils import get_dataset_path
 from filelock import FileLock
 
 
+@pytest.fixture(scope="session", autouse=True)
+def enable_ctapipe_test_data_server():
+    """Enable ctapipe's test-data service only for the test session."""
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setenv("CTAPIPE_ENABLE_TEST_DATA_SERVER", "1")
+        yield
+
+
 @pytest.fixture(scope="session")
 def prod5_gamma_simtel_path(tmp_path_factory):
     basetemp = tmp_path_factory.getbasetemp().parent
