@@ -231,7 +231,7 @@ class DLDataReader(Component):
         help=(
             "Minimum number of telescopes required globally after ``TableQualityQuery``. "
             "Events with fewer telescopes will be filtered out completely. "
-            "Requires mode to be ``stereo``."
+            "In ``stereo`` mode, this must not exceed the number of selected telescopes."
         ),
     ).tag(config=True)
 
@@ -370,6 +370,12 @@ class DLDataReader(Component):
             raise ValueError(
                 f"Stereo mode requires at least two selected telescopes (currently: '{n_selected_tels}'). "
                 "Please select more telescopes or use the mono mode."
+            )
+        if self.mode == "stereo" and n_selected_tels < self.min_telescopes:
+            raise ValueError(
+                f"Configured min_telescopes is {self.min_telescopes}, "
+                f"but there are only {n_selected_tels} selected telescopes. "
+                "Select more telescopes or reduce min_telescopes."
             )
         # Check that all files have compatible SubarrayDescriptions
         if self.subarray_check != "disabled":
