@@ -40,6 +40,8 @@ jobs:
           key: ctapipe-data-${{ runner.os }}-v3
       - name: Install ctapipe and download data
         if: steps.cache-data.outputs.cache-hit != 'true'
+        env:
+          CTAPIPE_ENABLE_TEST_DATA_SERVER: "1"
         run: |
           pip install ctapipe==0.25.0 # For writing lowest possible version of SUPPORTED_TAB_VERSIONS
           python - <<'PY'
