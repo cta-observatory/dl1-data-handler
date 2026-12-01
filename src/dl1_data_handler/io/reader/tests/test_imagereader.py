@@ -187,3 +187,22 @@ def test_stereo_with_single_telescope(dl1_gamma_file):
     config = Config({"DLImageReader": {"mode": "stereo", "allowed_tels": [4]}})
     with pytest.raises(ValueError, match="at least two selected telescopes"):
         DLImageReader(input_url_signal=[dl1_gamma_file], config=config)
+
+
+def test_stereo_min_telescopes_against_selection(dl1_gamma_file):
+    """Stereo selection must contain at least the configured minimum."""
+    min_telescopes = 3
+    config = Config(
+        {
+            "DLImageReader": {
+                "mode": "stereo",
+                "allowed_tels": [9, 29],
+                "min_telescopes": min_telescopes,
+            }
+        }
+    )
+    with pytest.raises(
+        ValueError,
+        match="Configured min_telescopes is 3, but there are only 2 selected telescopes",
+    ):
+        DLImageReader(input_url_signal=[dl1_gamma_file], config=config)
