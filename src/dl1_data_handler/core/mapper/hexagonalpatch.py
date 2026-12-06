@@ -26,6 +26,8 @@ class HexagonalPatchMapper(ImageMapper):
     content of each sector is derived from the pixel mapping of the sector.
     """
 
+    _compute_default_oversampling_shape = False
+
     trigger_geometry_version = CaselessStrEnum(
         ["v1"],
         default_value="v1",

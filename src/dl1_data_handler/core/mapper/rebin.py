@@ -2,12 +2,11 @@
 This module defines the ``ImageMapper`` subclass ``RebinMapper`` that hold the basic functionality for mapping raw 1D vectors into 2D mapped images using the rebinning method.
 """
 
-from collections import Counter
-
 import numpy as np
 from ctapipe.core.traits import Float, Int
 from ctapipe.instrument.camera import PixelShape
 from scipy import spatial
+from scipy.sparse import coo_matrix
 
 from dl1_data_handler.core.mapper.image import ImageMapper
 
@@ -41,7 +40,8 @@ class RebinMapper(ImageMapper):
         help=(
             "Maximum memory in GB that RebinMapper is allowed to allocate. "
             "Set to None to disable memory checks. Default is 10 GB. "
-            "Note: RebinMapper uses approximately (image_shape * 10)^2 * image_shape^2 * 4 bytes."
+            "Note: RebinMapper uses approximately (image_shape * 10)^2 * 28 bytes "
+            "during table construction."
         ),
     ).tag(config=True)
 
@@ -87,71 +87,50 @@ class RebinMapper(ImageMapper):
 
         # Validate memory requirements before proceeding (if max_memory_gb is set)
         if self.max_memory_gb is not None:
-            # RebinMapper uses a fine grid (internal_shape * rebinning_mult_factor)^2
-            # and creates a mapping matrix of shape (fine_grid_size, internal_shape, internal_shape)
+            # Fine grid output_grid (float64 x2) + nn_index (int64) + sparse coordinate arrays (~28 bytes/point)
             fine_grid_size = (self.internal_shape * self.rebinning_mult_factor) ** 2
-            estimated_memory_gb = (
-                fine_grid_size * self.internal_shape * self.internal_shape * 4
-            ) / (1024**3)  # 4 bytes per float32
+            estimated_memory_gb = (fine_grid_size * 28) / (1024**3)
 
             if estimated_memory_gb > self.max_memory_gb:
                 raise ValueError(
                     f"RebinMapper with image_shape={self.image_shape} would require "
-                    f"approximately {estimated_memory_gb:.1f} GB of memory, which exceeds "
-                    f"the limit of {self.max_memory_gb:.1f} GB. "
+                    f"approximately {estimated_memory_gb:.4f} GB of memory, which exceeds "
+                    f"the limit of {self.max_memory_gb:.4f} GB. "
                     f"To allow this allocation, set max_memory_gb to a higher value or None. "
-                    f"Alternatively, consider using a smaller interpolation_image_shape (recommended < 60) "
+                    f"Alternatively, consider using a smaller interpolation_image_shape "
                     f"or use BilinearMapper or BicubicMapper instead, which are more memory-efficient."
                 )
 
-        # Creating the hexagonal and the output grid for the conversion methods.
-        input_grid, output_grid = super()._get_grids_for_interpolation()
-        # Calculate the mapping table
-        self.mapping_table = self._generate_table(input_grid, output_grid)
+        cache_extra = (int(self.image_shape), int(self.rebinning_mult_factor))
+        if not self._try_load_cached_mapping(cache_extra):
+            # Creating the hexagonal and the output grid for the conversion methods.
+            input_grid, output_grid = super()._get_grids_for_interpolation()
+            # Calculate the mapping table
+            self.mapping_table = self._generate_table(input_grid, output_grid)
+            self._save_cached_mapping(cache_extra)
 
     def _generate_table(self, input_grid, output_grid):
-        # Finding the nearest point in the hexagonal grid for each point in the square grid
+        # Finding the nearest point in the hexagonal grid for each fine subpixel
         tree = spatial.cKDTree(input_grid)
-        nn_index = np.reshape(
-            tree.query(output_grid)[1],
-            (
-                self.internal_shape * self.rebinning_mult_factor,
-                self.internal_shape * self.rebinning_mult_factor,
-            ),
+        m = self.rebinning_mult_factor
+        nn_index = tree.query(output_grid)[1].reshape(
+            self.internal_shape, m, self.internal_shape, m
         )
-        # Calculating the overlapping area/weights for each square pixel
-        mapping_matrix = np.zeros(
-            (output_grid.shape[0], self.internal_shape, self.internal_shape),
+        pad = self.internal_pad
+        nn_sub = nn_index[
+            pad : self.internal_shape - pad,
+            :,
+            pad : self.internal_shape - pad,
+            :,
+        ]
+        nn_sub = np.flip(nn_sub, axis=0)
+        h = self.image_shape
+        in_rows = nn_sub.transpose(0, 2, 1, 3).reshape(h * h, m * m).ravel()
+        out_cols = np.repeat(np.arange(h * h, dtype=np.int32), m * m)
+        valid = in_rows < self.n_pixels
+        weights = np.full(np.count_nonzero(valid), 1.0 / (m * m), dtype=np.float32)
+        return coo_matrix(
+            (weights, (in_rows[valid], out_cols[valid])),
+            shape=(self.n_pixels, h * h),
             dtype=np.float32,
-        )
-        # Create a grid of indices
-        y_indices, x_indices = np.meshgrid(
-            np.arange(
-                0,
-                self.internal_shape * self.rebinning_mult_factor,
-                self.rebinning_mult_factor,
-            ),
-            np.arange(
-                0,
-                self.internal_shape * self.rebinning_mult_factor,
-                self.rebinning_mult_factor,
-            ),
-            indexing="ij",
-        )
-        # Flatten the grid indices
-        y_indices = y_indices.flatten()
-        x_indices = x_indices.flatten()
-        # Iterate over the flattened grid indices
-        for y_grid, x_grid in zip(y_indices, x_indices):
-            counter = Counter(
-                nn_index[
-                    y_grid : y_grid + self.rebinning_mult_factor,
-                    x_grid : x_grid + self.rebinning_mult_factor,
-                ].flatten()
-            )
-            pixel_index = np.array(list(counter.keys()))
-            weights = np.array(list(counter.values())) / np.sum(list(counter.values()))
-            y_idx = int(y_grid / self.rebinning_mult_factor)
-            x_idx = int(x_grid / self.rebinning_mult_factor)
-            mapping_matrix[pixel_index, y_idx, x_idx] = weights
-        return super()._get_sparse_mapping_matrix(mapping_matrix)
+        ).tocsr()

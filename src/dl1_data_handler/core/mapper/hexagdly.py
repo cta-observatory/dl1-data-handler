@@ -194,6 +194,8 @@ class HexagdlyMapper(ImageMapper):
     against e.g. ``BilinearMapper`` output would show it upside down.
     """
 
+    _compute_default_oversampling_shape = False
+
     def __init__(
         self,
         geometry,
@@ -248,6 +250,10 @@ class HexagdlyMapper(ImageMapper):
         flat_index = grid.row_idx.astype(
             np.int64
         ) * self.image_shape + grid.col_idx.astype(np.int64)
+        self._gather_in_rows = np.arange(self.n_pixels, dtype=np.intp)
+        self._gather_out_cols = flat_index.astype(np.intp)
+        self._gather_weight = 1.0
+        self._is_identity_scatter = True
         self.mapping_table = csr_matrix(
             (
                 np.ones(self.n_pixels, dtype=np.float32),
