@@ -2,8 +2,9 @@
 This module defines the base ``ImageMapper`` classes that hold the basic functionality for mapping raw 1D vectors into 2D mapped images.
 """
 
+import copy
 from abc import ABC, abstractmethod
-from collections import namedtuple
+from collections import OrderedDict, namedtuple
 
 import astropy.units as u
 import numpy as np
@@ -11,7 +12,29 @@ from ctapipe.core import Component
 from scipy import spatial
 from scipy.sparse import csr_matrix
 
-__all__ = ["ImageMapper"]
+__all__ = ["ImageMapper", "clear_mapping_cache"]
+
+_MAX_CACHE_ENTRIES = 64
+_MAPPING_CACHE: OrderedDict[tuple, dict] = OrderedDict()
+
+
+def clear_mapping_cache() -> None:
+    """Clear the cached mapping tables for all ``ImageMapper`` instances."""
+    _MAPPING_CACHE.clear()
+
+
+def _get_cached_mapping(key: tuple):
+    cached = _MAPPING_CACHE.get(key)
+    if cached is not None:
+        _MAPPING_CACHE.move_to_end(key)
+    return cached
+
+
+def _store_cached_mapping(key: tuple, payload: dict) -> None:
+    _MAPPING_CACHE[key] = payload
+    _MAPPING_CACHE.move_to_end(key)
+    while len(_MAPPING_CACHE) > _MAX_CACHE_ENTRIES:
+        _MAPPING_CACHE.popitem(last=False)
 
 
 class ImageMapper(ABC, Component):
@@ -59,6 +82,7 @@ class ImageMapper(ABC, Component):
     # Constants for the ImageMapper classes
     Constants = namedtuple("Constants", ["decimal_precision", "tick_interval_limit"])
     constants = Constants(3, 0.002)
+    _compute_default_oversampling_shape = True
 
     @abstractmethod
     def __init__(
@@ -93,8 +117,8 @@ class ImageMapper(ABC, Component):
             parent=parent,
             **component_kwargs,
         )
-        # Camera types
-        self.geometry = geometry
+        # Camera types — deep-copy geometry so rotate() never mutates caller's object
+        self.geometry = copy.deepcopy(geometry)
         self.camera_type = self.geometry.name
         self.n_pixels = self.geometry.n_pixels
         # Rotate the pixel positions by the pixel to align
@@ -125,26 +149,81 @@ class ImageMapper(ABC, Component):
         # Therefore, we are using a default padding to ensure that the camera pixels aren't affected.
         # The default padding is removed after the conversion is finished.
         self.internal_pad = 0
-        # Retrieve default shape of the image from the oversampling method.
-        _, output_grid = self._get_grids_for_oversampling()
-        # This value can be overwritten by the subclass
-        self.image_shape = int(len(output_grid) ** 0.5)
+        self._gather_in_rows = None
+        self._gather_out_cols = None
+        self._gather_weight = 1.0
+        self._is_identity_scatter = False
+        self._oversampling_grids = None
+        # Retrieve default shape of the image from the oversampling method only when needed.
+        if (
+            self._compute_default_oversampling_shape
+            and getattr(self, "interpolation_image_shape", None) is None
+        ):
+            input_grid, output_grid = self._get_grids_for_oversampling()
+            self._oversampling_grids = (input_grid, output_grid)
+            self.image_shape = int(len(output_grid) ** 0.5)
+        else:
+            self.image_shape = 0
 
-        # Only needed for rebinnig
+        # Only needed for rebinning
         self.rebinning_mult_factor = 1
 
         # Set the indexed matrix to None
         self.index_matrix = None
         self.cam_neighbor_array = None
 
-    def map_image(self, raw_vectors: np.ndarray) -> np.ndarray:
+    def _cache_key(self, extra: tuple = ()) -> tuple:
+        return (
+            self.__class__.__name__,
+            self.camera_type,
+            int(self.n_pixels),
+            np.asarray(self.pix_x, dtype=np.float64).tobytes(),
+            np.asarray(self.pix_y, dtype=np.float64).tobytes(),
+            extra,
+        )
+
+    def _try_load_cached_mapping(self, extra: tuple = ()) -> bool:
+        """Restore cached mapping table and metadata if present; return True on hit."""
+        cached = _get_cached_mapping(self._cache_key(extra))
+        if cached is None:
+            return False
+        self.image_shape = cached["image_shape"]
+        self.internal_shape = cached["internal_shape"]
+        self.mapping_table = cached["mapping_table"]
+        self._gather_in_rows = cached["gather_in_rows"]
+        self._gather_out_cols = cached["gather_out_cols"]
+        self._gather_weight = cached["gather_weight"]
+        self._is_identity_scatter = cached["is_identity_scatter"]
+        self.index_matrix = cached["index_matrix"]
+        return True
+
+    def _save_cached_mapping(self, extra: tuple = ()) -> None:
+        """Store built mapping table and metadata in the bounded module cache."""
+        _store_cached_mapping(
+            self._cache_key(extra),
+            {
+                "image_shape": self.image_shape,
+                "internal_shape": self.internal_shape,
+                "mapping_table": self.mapping_table,
+                "gather_in_rows": self._gather_in_rows,
+                "gather_out_cols": self._gather_out_cols,
+                "gather_weight": self._gather_weight,
+                "is_identity_scatter": self._is_identity_scatter,
+                "index_matrix": self.index_matrix,
+            },
+        )
+
+    def map_image(
+        self, raw_vectors: np.ndarray, *, channel_order: str = "channels_last"
+    ) -> np.ndarray:
         """
         Map raw pixel vectors to 2D image representations.
 
         This method supports both a single image and a batch of images. The input
         pixel values are projected onto the image plane using the precomputed
         mapping table. The operation is vectorized over images and channels and
-        uses sparse matrix multiplication for efficient processing.
+        uses sparse matrix multiplication (or direct gather/scatter for 1-to-1
+        mappers) for efficient processing.
 
         Parameters
         ----------
@@ -159,6 +238,8 @@ class ImageMapper(ABC, Component):
 
             Each pixel value should be ordered according to the camera pixel
             indexing scheme used to generate the mapping table.
+        channel_order : {'channels_last', 'channels_first'}, optional
+            Output channel ordering. Default is ``'channels_last'``.
 
         Returns
         -------
@@ -166,43 +247,97 @@ class ImageMapper(ABC, Component):
             The mapped image(s).
 
             For a single input image:
-                Shape ``(image_shape, image_shape, n_channels)``
+                Shape ``(image_shape, image_shape, n_channels)`` or
+                ``(n_channels, image_shape, image_shape)`` when ``channel_order='channels_first'``.
 
             For a batch input:
-                Shape ``(n_images, image_shape, image_shape, n_channels)``
-
-        Notes
-        -----
-        The mapping is performed by multiplying the input pixel vectors with
-        ``self.mapping_table``. For batched inputs, all images and channels are
-        combined into a single matrix multiplication to improve performance.
+                Shape ``(n_images, image_shape, image_shape, n_channels)`` or
+                ``(n_images, n_channels, image_shape, image_shape)`` when
+                ``channel_order='channels_first'``.
         """
+        if channel_order not in ("channels_last", "channels_first"):
+            raise ValueError(
+                f"Invalid channel_order '{channel_order}'. "
+                "Expected 'channels_last' or 'channels_first'."
+            )
         single_image = raw_vectors.ndim == 2
         if single_image:
             raw_vectors = raw_vectors[None, ...]
-        B, P, C = raw_vectors.shape
-        # (B*C, P)
-        x = raw_vectors.transpose(0, 2, 1).reshape(B * C, P)
-        # sparse multiplication
-        y = x @ self.mapping_table  # (B*C, H*W)
-        # (B, C, H, W)
-        y = y.reshape(B, C, self.image_shape, self.image_shape)
-        # (B, H, W, C) s
-        images = y.transpose(0, 2, 3, 1)
+
+        if self._gather_out_cols is not None and channel_order == "channels_last":
+            B, _, C = raw_vectors.shape
+            H = self.image_shape
+            out = np.zeros((B, H * H, C), dtype=np.float32)
+            gathered = (
+                raw_vectors
+                if self._is_identity_scatter
+                else raw_vectors[:, self._gather_in_rows, :]
+            )
+            if self._gather_weight != 1.0:
+                out[:, self._gather_out_cols, :] = gathered * np.float32(
+                    self._gather_weight
+                )
+            else:
+                out[:, self._gather_out_cols, :] = gathered
+            images = out.reshape(B, H, H, C)
+            return images[0] if single_image else images
+
+        raw_bcp = np.ascontiguousarray(raw_vectors.transpose(0, 2, 1), dtype=np.float32)
+        images = self.map_images_channel_first(raw_bcp, channel_order=channel_order)
         return images[0] if single_image else images
+
+    def map_images_channel_first(
+        self, raw_bcp: np.ndarray, *, channel_order: str = "channels_last"
+    ) -> np.ndarray:
+        """
+        Map a batch of channel-first pixel vectors ``(B, C, n_pixels)`` to 2D images.
+
+        Avoids intermediate transposes when the caller already has ``(B, C, n_pixels)``
+        buffers (such as ``DLImageReader``) and outputs contiguous ``(B, C, H, H)``
+        directly when ``channel_order='channels_first'``.
+        """
+        if channel_order not in ("channels_last", "channels_first"):
+            raise ValueError(
+                f"Invalid channel_order '{channel_order}'. "
+                "Expected 'channels_last' or 'channels_first'."
+            )
+        raw_bcp = np.ascontiguousarray(raw_bcp, dtype=np.float32)
+        B, C, P = raw_bcp.shape
+        H = self.image_shape
+        if self._gather_out_cols is not None:
+            flat_in = raw_bcp.reshape(B * C, P)
+            out = np.zeros((B * C, H * H), dtype=np.float32)
+            src = (
+                flat_in
+                if self._is_identity_scatter
+                else flat_in[:, self._gather_in_rows]
+            )
+            if self._gather_weight != 1.0:
+                out[:, self._gather_out_cols] = src * np.float32(self._gather_weight)
+            else:
+                out[:, self._gather_out_cols] = src
+            y = out.reshape(B, C, H, H)
+        else:
+            y = (raw_bcp.reshape(B * C, P) @ self.mapping_table).reshape(B, C, H, H)
+
+        if channel_order == "channels_first":
+            return y
+        return y.transpose(0, 2, 3, 1)
 
     def _get_virtual_pixels(self, x_ticks, y_ticks, pix_x, pix_y):
         """Get the virtual pixels outside of the camera."""
         gridpoints = np.array(np.meshgrid(x_ticks, y_ticks)).T.reshape(-1, 2)
         gridpoints = [tuple(point) for point in gridpoints.tolist()]
-        virtual_pixels = set(gridpoints) - set(zip(pix_x, pix_y))
-        virtual_pixels = np.array(list(virtual_pixels))
+        virtual_pixels = sorted(set(gridpoints) - set(zip(pix_x, pix_y)))
+        virtual_pixels = np.array(virtual_pixels)
         return virtual_pixels
 
     def _create_virtual_hex_pixels(
         self, first_ticks, second_ticks, first_pos, second_pos
     ):
         """Create virtual hexagonal pixels outside of the camera."""
+        first_ticks = list(first_ticks)
+        second_ticks = list(second_ticks)
         dist_first = np.around(
             abs(first_ticks[0] - first_ticks[1]),
             decimals=self.constants.decimal_precision,
@@ -280,21 +415,33 @@ class ImageMapper(ABC, Component):
 
     def _generate_nearestneighbor_table(self, input_grid, output_grid, pixel_weight):
         """Generate a nearest neighbor table for mapping."""
-        # Finding the nearest point in the hexagonal input grid
-        # for each point in the square utü grid
         tree = spatial.cKDTree(input_grid)
-        nn_index = np.reshape(
-            tree.query(output_grid)[1], (self.internal_shape, self.internal_shape)
+        nn_index = tree.query(output_grid)[1].reshape(
+            self.internal_shape, self.internal_shape
         )
-
-        mapping_matrix = np.zeros(
-            (input_grid.shape[0], self.internal_shape, self.internal_shape),
+        pad = self.internal_pad
+        nn_index = nn_index[
+            pad : self.internal_shape - pad,
+            pad : self.internal_shape - pad,
+        ]
+        nn_index = np.flip(nn_index, axis=0)
+        in_rows = nn_index.ravel()
+        out_cols = np.arange(self.image_shape * self.image_shape, dtype=np.int32)
+        valid = in_rows < self.n_pixels
+        valid_in = in_rows[valid].astype(np.intp, copy=False)
+        valid_out = out_cols[valid].astype(np.intp, copy=False)
+        self._gather_in_rows = valid_in
+        self._gather_out_cols = valid_out
+        self._gather_weight = float(pixel_weight)
+        self._is_identity_scatter = len(valid_in) == self.n_pixels and np.array_equal(
+            valid_in, np.arange(self.n_pixels)
+        )
+        data = np.full(len(valid_in), pixel_weight, dtype=np.float32)
+        return csr_matrix(
+            (data, (valid_in, valid_out)),
+            shape=(self.n_pixels, self.image_shape * self.image_shape),
             dtype=np.float32,
         )
-        for y_grid in np.arange(self.internal_shape):
-            for x_grid in np.arange(self.internal_shape):
-                mapping_matrix[nn_index[y_grid][x_grid]][y_grid][x_grid] = pixel_weight
-        return self._get_sparse_mapping_matrix(mapping_matrix)
 
     def _get_sparse_mapping_matrix(self, mapping_matrix, normalize=False):
         """Get a sparse mapping matrix from the given mapping matrix."""
@@ -438,8 +585,8 @@ class ImageMapper(ABC, Component):
         (
             first_pos,
             second_pos,
-            dist_first,
-            dist_second,
+            _dist_first,
+            _dist_second,
         ) = self._create_virtual_hex_pixels(
             first_ticks, second_ticks, first_pos, second_pos
         )
