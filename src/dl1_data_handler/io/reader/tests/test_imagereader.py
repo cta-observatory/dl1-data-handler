@@ -206,3 +206,164 @@ def test_stereo_min_telescopes_against_selection(dl1_gamma_file):
         match="Configured min_telescopes is 3, but there are only 2 selected telescopes",
     ):
         DLImageReader(input_url_signal=[dl1_gamma_file], config=config)
+
+
+def test_get_unmapped_image_fixes():
+    """Verify peak_time immutability, empty-mask zero guard, and negative offsets."""
+    orig_peak = np.array([10.0, 20.0, 30.0, 40.0], dtype=np.float32)
+    peak_copy = orig_peak.copy()
+    dl1_event = {
+        "image": np.array([20.0, 40.0, -20.0, 0.0], dtype=np.float32),
+        "image_mask": np.array([0, 0, 0, 0], dtype=np.int32),
+        "peak_time": peak_copy,
+    }
+    transforms = {
+        "image_scale": 2.0,
+        "image_offset": -10.0,
+        "peak_time_scale": 2.0,
+        "peak_time_offset": -5.0,
+    }
+    channels = [
+        "image",
+        "log_image",
+        "relative_peak_time",
+        "cleaned_relative_peak_time",
+    ]
+    unmapped = get_unmapped_image(dl1_event, channels, transforms)
+
+    # Caller's peak_time array must never be mutated in place
+    np.testing.assert_array_equal(peak_copy, orig_peak)
+
+    # Decompression: raw / scale - offset => image/2 - (-10) = image/2 + 10 = [20, 30, 0, 10]
+    expected_image = np.array([20.0, 30.0, 0.0, 10.0], dtype=np.float32)
+    np.testing.assert_allclose(unmapped[:, 0], expected_image)
+
+    # log_image uses decompressed image (index 3 has raw=0 -> decompressed=10 > 0)
+    expected_log = np.array(
+        [np.log10(20.0), np.log10(30.0), 0.0, np.log10(10.0)], dtype=np.float32
+    )
+    np.testing.assert_allclose(unmapped[:, 1], expected_log)
+
+    # peak_time decompressed = [10, 15, 20, 25], mean = 17.5 -> [-7.5, -2.5, 2.5, 7.5]
+    np.testing.assert_allclose(unmapped[:, 2], np.array([-7.5, -2.5, 2.5, 7.5]))
+
+    # Empty image_mask with cleaned_relative_peak_time must produce 0.0, never NaN
+    assert not np.any(np.isnan(unmapped[:, 3]))
+    np.testing.assert_array_equal(unmapped[:, 3], np.zeros(4, dtype=np.float32))
+
+
+def test_dl1_image_reader_channels_first_and_batch_dict_mono(dl1_gamma_file):
+    """Verify channel_order='channels_first' and generate_batch_dict in mono mode."""
+    cfg_cl = Config(
+        {"DLImageReader": {"allowed_tels": [4], "channel_order": "channels_last"}}
+    )
+    cfg_cf = Config(
+        {"DLImageReader": {"allowed_tels": [4], "channel_order": "channels_first"}}
+    )
+    with (
+        DLImageReader(input_url_signal=[dl1_gamma_file], config=cfg_cl) as r_cl,
+        DLImageReader(input_url_signal=[dl1_gamma_file], config=cfg_cf) as r_cf,
+    ):
+        assert r_cf.input_shape == (2, 110, 110)
+        b_cl = r_cl.generate_mono_batch([0])
+        b_cf = r_cf.generate_mono_batch([0])
+        assert b_cf["features"].shape == (1, 2, 110, 110)
+        np.testing.assert_array_equal(
+            b_cf["features"].data, np.transpose(b_cl["features"].data, (0, 3, 1, 2))
+        )
+
+        d_all = r_cl.generate_batch_dict([0])
+        assert list(d_all.keys()) == b_cl.colnames
+        for col in b_cl.colnames:
+            np.testing.assert_array_equal(d_all[col], b_cl[col].data)
+
+        d_meta = r_cl.generate_batch_dict([0], columns=["obs_id"])
+        assert list(d_meta.keys()) == ["obs_id"]
+        np.testing.assert_array_equal(d_meta["obs_id"], b_cl["obs_id"].data)
+
+        d_feat = r_cl.generate_batch_dict([0], columns=["obs_id", "features"])
+        assert list(d_feat.keys()) == ["obs_id", "features"]
+        np.testing.assert_array_equal(d_feat["features"], b_cl["features"].data)
+
+        with pytest.raises(KeyError):
+            r_cl.generate_batch_dict([0], columns=["nonexistent_column"])
+
+
+def test_dl1_image_reader_stereo_dict_channels_first_and_missing_tel_params(
+    dl1_gamma_file,
+):
+    """Verify stereo channels_first, generate_batch_dict, and NaN Hillas params for missing tels."""
+    cfg_cl = Config(
+        {
+            "DLImageReader": {
+                "mode": "stereo",
+                "allowed_tels": [9, 29],
+                "channel_order": "channels_last",
+            }
+        }
+    )
+    cfg_cf = Config(
+        {
+            "DLImageReader": {
+                "mode": "stereo",
+                "allowed_tels": [9, 29],
+                "channel_order": "channels_first",
+            }
+        }
+    )
+    with (
+        DLImageReader(input_url_signal=[dl1_gamma_file], config=cfg_cl) as r_cl,
+        DLImageReader(input_url_signal=[dl1_gamma_file], config=cfg_cf) as r_cf,
+    ):
+        n_ev = r_cl.get_n_events()
+        assert n_ev >= 2
+        indices = list(range(n_ev))
+        b_cl = r_cl.generate_stereo_batch(indices)
+        b_cf = r_cf.generate_stereo_batch(indices)
+        n_tel = len(r_cl.tel_ids)
+        h = r_cl.image_mappers[r_cl.cam_name].image_shape
+        assert b_cf["features"].shape == (n_ev * n_tel, 2, h, h)
+        np.testing.assert_array_equal(
+            b_cf["features"].data, np.transpose(b_cl["features"].data, (0, 3, 1, 2))
+        )
+
+        # Missing telescopes (table_index < 0) must get NaN float Hillas params, not last row
+        table_idx = b_cl["table_index"].data
+        assert np.any(table_idx < 0)
+        params = r_cl.get_parameters(
+            b_cl, ["obs_id", "event_id", "tel_id", "hillas_intensity"]
+        )
+        assert np.all(np.isnan(np.asarray(params["hillas_intensity"])[table_idx < 0]))
+
+        # generate_batch_dict shapes & caller order preservation
+        rev_idx = [n_ev - 1, 0]
+        d_rev = r_cl.generate_batch_dict(rev_idx)
+        assert list(d_rev.keys()) == b_cl.colnames
+        assert d_rev["obs_id"].shape == (2,)
+        assert d_rev["tel_id"].shape == (2, n_tel)
+        assert d_rev["features"].shape == (2, n_tel, h, h, 2)
+        b_last = r_cl.generate_stereo_batch([n_ev - 1])
+        b_first = r_cl.generate_stereo_batch([0])
+        np.testing.assert_array_equal(d_rev["features"][0], b_last["features"].data)
+        np.testing.assert_array_equal(d_rev["features"][1], b_first["features"].data)
+
+        d_sub = r_cl.generate_batch_dict(rev_idx, columns=["obs_id"])
+        assert list(d_sub.keys()) == ["obs_id"]
+        d_feat = r_cl.generate_batch_dict(rev_idx, columns=["obs_id", "features"])
+        assert list(d_feat.keys()) == ["obs_id", "features"]
+        np.testing.assert_array_equal(d_feat["features"], d_rev["features"])
+
+
+def test_dl1_reader_context_manager_and_close_files(dl1_gamma_file):
+    """Context manager and close_files() must close all underlying HDF5 handles."""
+    cfg = Config({"DLImageReader": {"allowed_tels": [4]}})
+    with DLImageReader(input_url_signal=[dl1_gamma_file], config=cfg) as reader:
+        handles = list(reader._file_handles)
+        assert handles and all(h.isopen for h in handles)
+    assert all(not h.isopen for h in handles)
+
+    reader2 = DLImageReader(input_url_signal=[dl1_gamma_file], config=cfg)
+    handles2 = list(reader2._file_handles)
+    assert handles2 and all(h.isopen for h in handles2)
+    reader2.close_files()
+    assert all(not h.isopen for h in handles2)
