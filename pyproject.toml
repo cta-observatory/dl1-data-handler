@@ -30,16 +30,10 @@ requires-python = ">=3.12"
 dependencies = [
     "ctapipe~=0.33",
     "astropy",
-    "eventio",
     "numpy",
-    "pandas",
-    "pip",
-    "pyyaml",
     "scipy",
     "tables~=3.11",
     "traitlets",
-    "pydot",
-    "setuptools",
 ]
 
 dynamic = ["version"]
@@ -61,6 +55,7 @@ all = [
 
 tests = [
   "dl1_data_handler",
+  "eventio",
   "pytest",
   "pytest-xdist",
   "filelock",
