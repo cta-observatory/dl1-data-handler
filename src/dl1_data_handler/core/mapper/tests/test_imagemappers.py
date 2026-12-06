@@ -19,6 +19,7 @@ from dl1_data_handler.core import (
     ShiftingMapper,
     SquareMapper,
 )
+from dl1_data_handler.core.mapper.image import clear_mapping_cache
 
 
 def load_camera_geometry(camera_name):
@@ -64,20 +65,13 @@ class TestInterpolationImageShape:
         This is a regression test for issue #171 where passing
         interpolation_image_shape directly to mapper constructors
         was silently ignored.
-
-        Note: RebinMapper uses a small size (10) and increased max_memory_gb
-        to avoid excessive memory requirements during testing.
         """
-        # Request a custom interpolation grid size
-        # Use smaller size for RebinMapper due to memory requirements
+        # Request a custom interpolation grid size (smaller for RebinMapper for speed)
         custom_size = 10 if mapper_class == RebinMapper else 55
 
-        # RebinMapper needs max_memory_gb set higher to allow the allocation
-        kwargs = {"interpolation_image_shape": custom_size}
-        if mapper_class == RebinMapper:
-            kwargs["max_memory_gb"] = 100
-
-        mapper = mapper_class(geometry=lstcam_geometry, **kwargs)
+        mapper = mapper_class(
+            geometry=lstcam_geometry, interpolation_image_shape=custom_size
+        )
 
         # Verify the trait is set correctly
         assert mapper.interpolation_image_shape == custom_size, (
@@ -102,20 +96,12 @@ class TestInterpolationImageShape:
     def test_interpolation_image_shape_output(
         self, lstcam_geometry, sample_image, mapper_class
     ):
-        """Test that the output image has the correct shape when interpolation_image_shape is set.
-
-        Note: RebinMapper uses a small size (10) and increased max_memory_gb
-        to avoid excessive memory requirements during testing.
-        """
-        # Use smaller size for RebinMapper due to memory requirements
+        """Test that the output image has the correct shape when interpolation_image_shape is set."""
         custom_size = 10 if mapper_class == RebinMapper else 138
 
-        # RebinMapper needs max_memory_gb set higher to allow the allocation
-        kwargs = {"interpolation_image_shape": custom_size}
-        if mapper_class == RebinMapper:
-            kwargs["max_memory_gb"] = 100
-
-        mapper = mapper_class(geometry=lstcam_geometry, **kwargs)
+        mapper = mapper_class(
+            geometry=lstcam_geometry, interpolation_image_shape=custom_size
+        )
 
         # Map the image
         mapped_image = mapper.map_image(sample_image)
@@ -128,14 +114,10 @@ class TestInterpolationImageShape:
 
     @pytest.mark.parametrize(
         "mapper_class",
-        [BilinearMapper, BicubicMapper, NearestNeighborMapper],
+        [BilinearMapper, BicubicMapper, NearestNeighborMapper, RebinMapper],
     )
     def test_default_image_shape(self, lstcam_geometry, mapper_class):
-        """Test that mappers use default image_shape when interpolation_image_shape is not set.
-
-        Note: RebinMapper is excluded from this test because its default size (110)
-        exceeds the default memory limit (10 GB), requiring ~67 GB.
-        """
+        """Test that mappers use default image_shape when interpolation_image_shape is not set."""
         mapper = mapper_class(geometry=lstcam_geometry)
 
         # Default for LSTCam should be 110
@@ -157,6 +139,7 @@ class TestMapperBasicFunctionality:
             BilinearMapper,
             BicubicMapper,
             NearestNeighborMapper,
+            RebinMapper,
             AxialMapper,
             HexagdlyMapper,
             OversamplingMapper,
@@ -164,12 +147,7 @@ class TestMapperBasicFunctionality:
         ],
     )
     def test_hexagonal_mapper_instantiation(self, lstcam_geometry, mapper_class):
-        """Test that hexagonal mappers can be instantiated.
-
-        Note: RebinMapper is excluded from this test because its default size (110)
-        exceeds the default memory limit (10 GB). See test_rebinmapper_small_size_works
-        for RebinMapper instantiation test with appropriate parameters.
-        """
+        """Test that hexagonal mappers can be instantiated."""
         mapper = mapper_class(geometry=lstcam_geometry)
         assert mapper is not None
         assert mapper.mapping_table is not None
@@ -200,6 +178,7 @@ class TestMapperBasicFunctionality:
             BilinearMapper,
             BicubicMapper,
             NearestNeighborMapper,
+            RebinMapper,
             AxialMapper,
             HexagdlyMapper,
             OversamplingMapper,
@@ -207,12 +186,7 @@ class TestMapperBasicFunctionality:
         ],
     )
     def test_mapper_output_shape(self, lstcam_geometry, sample_image, mapper_class):
-        """Test that mappers produce correctly shaped output.
-
-        Note: RebinMapper is excluded from this test because its default size (110)
-        exceeds the default memory limit (10 GB). See test_rebinmapper_small_size_works
-        for RebinMapper output shape test with appropriate parameters.
-        """
+        """Test that mappers produce correctly shaped output."""
         mapper = mapper_class(geometry=lstcam_geometry)
         mapped_image = mapper.map_image(sample_image)
 
@@ -227,6 +201,7 @@ class TestMapperBasicFunctionality:
             BilinearMapper,
             BicubicMapper,
             NearestNeighborMapper,
+            RebinMapper,
             AxialMapper,
             HexagdlyMapper,
             OversamplingMapper,
@@ -234,12 +209,7 @@ class TestMapperBasicFunctionality:
         ],
     )
     def test_mapper_multichannel(self, lstcam_geometry, mapper_class):
-        """Test that mappers work with multi-channel input.
-
-        Note: RebinMapper is excluded from this test because its default size (110)
-        exceeds the default memory limit (10 GB). See test_rebinmapper_small_size_works
-        for RebinMapper multichannel test with appropriate parameters.
-        """
+        """Test that mappers work with multi-channel input."""
         # Create a 2-channel image
         multichannel_image = np.random.rand(lstcam_geometry.n_pixels, 2).astype(
             np.float32
@@ -260,6 +230,7 @@ class TestMapperBatchFunctionality:
             BilinearMapper,
             BicubicMapper,
             NearestNeighborMapper,
+            RebinMapper,
             AxialMapper,
             HexagdlyMapper,
             OversamplingMapper,
@@ -271,9 +242,6 @@ class TestMapperBatchFunctionality:
 
         The batch interface should produce the same result as mapping each
         image individually, while returning an additional batch dimension.
-
-        Note: RebinMapper is excluded because its default configuration requires
-        special memory handling.
         """
         rng = np.random.default_rng(42)
 
@@ -326,30 +294,41 @@ class TestMapperBatchFunctionality:
 class TestRebinMapperMemoryValidation:
     """Test RebinMapper memory validation and functionality."""
 
-    def test_rebinmapper_default_size_exceeds_limit(self, lstcam_geometry):
-        """Test that RebinMapper default size exceeds the default memory limit.
+    def test_rebinmapper_default_size_succeeds(self, lstcam_geometry):
+        """Test that RebinMapper default size fits well within the default memory limit."""
+        mapper = RebinMapper(geometry=lstcam_geometry)
+        assert mapper is not None
+        assert mapper.image_shape == 110
+        assert mapper.mapping_table is not None
 
-        RebinMapper's default behavior requires ~67 GB for LSTCam, which exceeds
-        the 10 GB default safety limit. This is expected behavior.
-        """
-        # Default size (110) should raise ValueError due to memory requirements
+    def test_rebinmapper_exceeding_limit_raises_error(self, lstcam_geometry):
+        """Test that RebinMapper raises ValueError when exceeding max_memory_gb."""
         with pytest.raises(
             ValueError, match="would require approximately.*GB of memory"
         ):
-            RebinMapper(geometry=lstcam_geometry)
+            RebinMapper(
+                geometry=lstcam_geometry,
+                interpolation_image_shape=110,
+                max_memory_gb=0.01,
+            )
 
-    def test_rebinmapper_large_size_raises_error(self, lstcam_geometry):
-        """Test that RebinMapper raises ValueError for large interpolation_image_shape."""
-        # Large size should raise ValueError with even more memory requirements
         with pytest.raises(
             ValueError, match="would require approximately.*GB of memory"
         ):
-            RebinMapper(geometry=lstcam_geometry, interpolation_image_shape=200)
+            RebinMapper(
+                geometry=lstcam_geometry,
+                interpolation_image_shape=200,
+                max_memory_gb=0.01,
+            )
 
     def test_rebinmapper_error_message_helpful(self, lstcam_geometry):
         """Test that RebinMapper error message suggests alternatives."""
         try:
-            RebinMapper(geometry=lstcam_geometry, interpolation_image_shape=200)
+            RebinMapper(
+                geometry=lstcam_geometry,
+                interpolation_image_shape=200,
+                max_memory_gb=0.01,
+            )
             pytest.fail("Should have raised ValueError")
         except ValueError as e:
             error_msg = str(e)
@@ -363,8 +342,6 @@ class TestRebinMapperMemoryValidation:
 
     def test_rebinmapper_disable_memory_check(self, lstcam_geometry):
         """Test that RebinMapper memory check can be disabled with max_memory_gb=None."""
-        # Small size that would normally pass, but we're testing the None behavior
-        # Note: We still use a small size to avoid actually allocating huge memory
         mapper = RebinMapper(
             geometry=lstcam_geometry, interpolation_image_shape=10, max_memory_gb=None
         )
@@ -373,28 +350,25 @@ class TestRebinMapperMemoryValidation:
 
     def test_rebinmapper_custom_memory_limit(self, lstcam_geometry):
         """Test that RebinMapper respects custom max_memory_gb values."""
-        # Size that requires ~0.13 GB should pass with 1 GB limit
+        # Default 110 size (~0.035 GB) should pass with 1 GB limit
         mapper = RebinMapper(
-            geometry=lstcam_geometry, interpolation_image_shape=10, max_memory_gb=1
+            geometry=lstcam_geometry, interpolation_image_shape=110, max_memory_gb=1
         )
         assert mapper is not None
 
-        # Size that requires ~0.13 GB should fail with 0.01 GB limit
+        # Default 110 size (~0.035 GB) should fail with 0.01 GB limit
         with pytest.raises(
             ValueError, match="would require approximately.*GB of memory"
         ):
             RebinMapper(
                 geometry=lstcam_geometry,
-                interpolation_image_shape=10,
+                interpolation_image_shape=110,
                 max_memory_gb=0.01,
             )
 
     def test_rebinmapper_small_size_works(self, lstcam_geometry, sample_image):
-        """Test that RebinMapper works with small interpolation_image_shape and increased limit."""
-        # Small size with increased memory limit should work
-        mapper = RebinMapper(
-            geometry=lstcam_geometry, interpolation_image_shape=10, max_memory_gb=100
-        )
+        """Test that RebinMapper works with small interpolation_image_shape."""
+        mapper = RebinMapper(geometry=lstcam_geometry, interpolation_image_shape=10)
         assert mapper is not None
         assert mapper.mapping_table is not None
 
@@ -569,3 +543,122 @@ class TestHexagdlyMapperSpecific:
             mapper.map_image(image)
 
         assert call_count["n"] == n_calls_after_construction
+
+
+class TestMapperOptimizationsAndContracts:
+    """Tests for geometry immutability, channel order, caching, and normalization."""
+
+    @pytest.mark.parametrize("mapper_class", [BilinearMapper, HexagdlyMapper])
+    def test_geometry_not_mutated_in_place(self, lstcam_geometry, mapper_class):
+        """Constructing a mapper must not mutate the caller's CameraGeometry."""
+        orig_x = lstcam_geometry.pix_x.to_value("m").copy()
+        orig_y = lstcam_geometry.pix_y.to_value("m").copy()
+        orig_rot = lstcam_geometry.pix_rotation
+
+        mapper_class(geometry=lstcam_geometry)
+
+        np.testing.assert_array_equal(lstcam_geometry.pix_x.to_value("m"), orig_x)
+        np.testing.assert_array_equal(lstcam_geometry.pix_y.to_value("m"), orig_y)
+        assert lstcam_geometry.pix_rotation == orig_rot
+
+    @pytest.mark.parametrize(
+        "mapper_class,kwargs",
+        [
+            (BilinearMapper, {}),
+            (BicubicMapper, {}),
+            (NearestNeighborMapper, {}),
+            (OversamplingMapper, {}),
+            (AxialMapper, {}),
+            (ShiftingMapper, {}),
+            (HexagdlyMapper, {}),
+            (RebinMapper, {"interpolation_image_shape": 10}),
+        ],
+    )
+    def test_channel_order_channels_first_and_batched_api(
+        self, lstcam_geometry, mapper_class, kwargs
+    ):
+        """Test channel_order='channels_first' and map_images_channel_first."""
+        mapper = mapper_class(geometry=lstcam_geometry, **kwargs)
+        rng = np.random.default_rng(123)
+        n_images, n_channels = 4, 2
+
+        img_2d = rng.random((lstcam_geometry.n_pixels, n_channels), dtype=np.float32)
+        out_2d_cl = mapper.map_image(img_2d, channel_order="channels_last")
+        out_2d_cf = mapper.map_image(img_2d, channel_order="channels_first")
+        assert out_2d_cf.shape == (n_channels, mapper.image_shape, mapper.image_shape)
+        np.testing.assert_array_equal(out_2d_cf, np.transpose(out_2d_cl, (2, 0, 1)))
+
+        img_3d = rng.random(
+            (n_images, lstcam_geometry.n_pixels, n_channels), dtype=np.float32
+        )
+        out_3d_cl = mapper.map_image(img_3d, channel_order="channels_last")
+        out_3d_cf = mapper.map_image(img_3d, channel_order="channels_first")
+        assert out_3d_cf.shape == (
+            n_images,
+            n_channels,
+            mapper.image_shape,
+            mapper.image_shape,
+        )
+        np.testing.assert_array_equal(out_3d_cf, np.transpose(out_3d_cl, (0, 3, 1, 2)))
+
+        raw_bcp = np.ascontiguousarray(img_3d.transpose(0, 2, 1))
+        fast_cf = mapper.map_images_channel_first(
+            raw_bcp, channel_order="channels_first"
+        )
+        fast_cl = mapper.map_images_channel_first(
+            raw_bcp, channel_order="channels_last"
+        )
+        np.testing.assert_allclose(fast_cf, out_3d_cf, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(fast_cl, out_3d_cl, rtol=1e-6, atol=1e-6)
+
+    def test_square_mapper_channel_order_and_batched_api(self):
+        """Test channel_order='channels_first' and map_images_channel_first for SquareMapper."""
+        square_geometry = load_camera_geometry("SCTCam")
+        mapper = SquareMapper(geometry=square_geometry)
+        rng = np.random.default_rng(7)
+        img_3d = rng.random((3, square_geometry.n_pixels, 2), dtype=np.float32)
+
+        out_cl = mapper.map_image(img_3d, channel_order="channels_last")
+        out_cf = mapper.map_image(img_3d, channel_order="channels_first")
+        np.testing.assert_array_equal(out_cf, np.transpose(out_cl, (0, 3, 1, 2)))
+
+        raw_bcp = np.ascontiguousarray(img_3d.transpose(0, 2, 1))
+        fast_cf = mapper.map_images_channel_first(
+            raw_bcp, channel_order="channels_first"
+        )
+        fast_cl = mapper.map_images_channel_first(
+            raw_bcp, channel_order="channels_last"
+        )
+        np.testing.assert_allclose(fast_cf, out_cf, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(fast_cl, out_cl, rtol=1e-6, atol=1e-6)
+
+    def test_mapping_cache_reuse_and_clear(self, lstcam_geometry, sample_image):
+        """Repeated mapper instantiation reuses cached table and clear_mapping_cache resets it."""
+        clear_mapping_cache()
+        m1 = BilinearMapper(geometry=lstcam_geometry)
+        m2 = BilinearMapper(geometry=lstcam_geometry)
+        assert m1.mapping_table.nnz == m2.mapping_table.nnz
+        np.testing.assert_array_equal(
+            m1.map_image(sample_image), m2.map_image(sample_image)
+        )
+
+        clear_mapping_cache()
+        m3 = BilinearMapper(geometry=lstcam_geometry)
+        np.testing.assert_allclose(
+            m1.map_image(sample_image), m3.map_image(sample_image), rtol=1e-6, atol=1e-6
+        )
+
+    def test_bicubic_and_rebin_interior_unit_normalization(self, lstcam_geometry):
+        """BicubicMapper and RebinMapper must map constant-1 interior pixels close to 1.0."""
+        ones = np.ones((lstcam_geometry.n_pixels, 1), dtype=np.float32)
+
+        bicubic = BicubicMapper(geometry=lstcam_geometry)
+        bicubic_img = bicubic.map_image(ones)[:, :, 0]
+        h_b = bicubic.image_shape
+        bicubic_center = bicubic_img[h_b // 4 : 3 * h_b // 4, h_b // 4 : 3 * h_b // 4]
+        np.testing.assert_allclose(bicubic_center, 1.0, atol=1e-4)
+
+        rebin = RebinMapper(geometry=lstcam_geometry, interpolation_image_shape=10)
+        rebin_img = rebin.map_image(ones)[:, :, 0]
+        rebin_center = rebin_img[3:7, 3:7]
+        np.testing.assert_allclose(rebin_center, 1.0, atol=1e-4)
