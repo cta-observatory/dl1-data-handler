@@ -3,13 +3,14 @@ This module defines the ``DLDataReader`` (abstract base class) and ``TableQualit
 """
 
 __all__ = [
+    "HDF5_LOCK",
+    "DLDataReader",
     "ProcessType",
     "TableQualityQuery",
-    "DLDataReader",
 ]
 
-import atexit
 import threading
+import weakref
 from abc import abstractmethod
 from collections import OrderedDict
 from enum import Enum
@@ -19,6 +20,7 @@ import tables
 from astropy import units as u
 from astropy.coordinates import AltAz, SkyCoord
 from astropy.table import (
+    Column,
     Table,
     join,
     unique,
@@ -51,7 +53,61 @@ from dl1_data_handler.core import ImageMapper
 # Reference (dummy) time to insert in the SkyCoord object as the default time
 LST_EPOCH = Time("2018-10-01T00:00:00", scale="utc")
 
-lock = threading.Lock()
+HDF5_LOCK = threading.Lock()
+lock = HDF5_LOCK
+
+
+def _close_file_handles(files_dict: OrderedDict) -> None:
+    """Close all open PyTables file handles in ``files_dict`` safely."""
+    with HDF5_LOCK:
+        for file_handle in list(files_dict.values()):
+            if getattr(file_handle, "isopen", False):
+                file_handle.close()
+
+
+def _group_by_file_and_tel(
+    file_indices: np.ndarray,
+    tel_ids: np.ndarray,
+    table_indices: np.ndarray,
+    active_mask: np.ndarray | None = None,
+):
+    """
+    Yield ``(file_idx, tel_id, sorted_table_indices, batch_positions)`` grouped by
+    ``(file_idx, tel_id)`` and sorted by ``table_index`` for sequential HDF5 reads.
+    """
+    if active_mask is not None:
+        active_pos = np.flatnonzero(active_mask)
+        if len(active_pos) == 0:
+            return
+        f_act = file_indices[active_pos]
+        t_act = tel_ids[active_pos]
+        idx_act = table_indices[active_pos]
+    else:
+        n = len(file_indices)
+        if n == 0:
+            return
+        active_pos = np.arange(n, dtype=np.intp)
+        f_act = file_indices
+        t_act = tel_ids
+        idx_act = table_indices
+
+    # Sort lexicographically by (file_idx, tel_id, table_idx)
+    order = np.lexsort((idx_act, t_act, f_act))
+    s_f = f_act[order]
+    s_t = t_act[order]
+    s_idx = idx_act[order]
+    s_pos = active_pos[order]
+
+    splits = np.flatnonzero((s_f[1:] != s_f[:-1]) | (s_t[1:] != s_t[:-1])) + 1
+    starts = np.concatenate(([0], splits))
+    ends = np.concatenate((splits, [len(order)]))
+    for start, end in zip(starts, ends):
+        yield (
+            int(s_f[start]),
+            int(s_t[start]),
+            s_idx[start:end],
+            s_pos[start:end],
+        )
 
 
 class ProcessType(Enum):
@@ -149,6 +205,16 @@ class DLDataReader(Component):
             "Set data loading mode. "
             "``mono``: single images of one telescope type "
             "``stereo``: events including multiple telescope types "
+        ),
+    ).tag(config=True)
+
+    channel_order = CaselessStrEnum(
+        ["channels_last", "channels_first"],
+        default_value="channels_last",
+        help=(
+            "Channel ordering of mapped 2D output tensors. "
+            "``channels_last`` produces (H, W, C) (Keras default); "
+            "``channels_first`` produces (C, H, W) (PyTorch native)."
         ),
     ).tag(config=True)
 
@@ -254,7 +320,7 @@ class DLDataReader(Component):
     def __init__(
         self,
         input_url_signal,
-        input_url_background=[],
+        input_url_background=None,
         config=None,
         parent=None,
         **kwargs,
@@ -264,24 +330,27 @@ class DLDataReader(Component):
         if not input_url_signal:
             raise TraitError("The 'input_url_signal' list cannot be empty.")
 
-        # Register the destructor to close all open files properly
-        atexit.register(self.__destructor)
         # Initialize the Table data quality query
         self.quality_query = TableQualityQuery(parent=self)
 
         # Construct dict of filename:file_handle pairs of an ordered file list
-        self.input_url_signal = input_url_signal
-        self.input_url_background = input_url_background
+        self.input_url_signal = list(input_url_signal)
+        self.input_url_background = (
+            list(input_url_background) if input_url_background else []
+        )
         self.files = OrderedDict()
+        # Use weakref.finalize so deleting the reader releases memory and closes files
+        self._finalizer = weakref.finalize(self, _close_file_handles, self.files)
         file_list = (
             self.input_url_signal + self.input_url_background
             if self.input_url_background
             else self.input_url_signal
         )
         for filename in np.sort(file_list):
-            with lock:
+            filename = str(filename)
+            with HDF5_LOCK:
                 self.files[filename] = tables.open_file(filename, mode="r")
-        self.first_file = list(self.files)[0]
+        self.first_file = next(iter(self.files))
         # Load CTAO metadata from the first file as a reference
         self.ctao_metadata = read_ctao_metadata(self.first_file)
         self.process_type = ProcessType(self.ctao_metadata.data.type)
@@ -291,7 +360,7 @@ class DLDataReader(Component):
             self.process_type == ProcessType.Simulation
             and int(self.data_format_version.split(".")[0].replace("v", "")) < 6
         ):
-            raise IOError(
+            raise OSError(
                 f"Provided ctapipe data format version is '{self.data_format_version}' (must be >= v.6.0.0 for Simulation)."
             )
         # Check for the minimum ctapipe data format version (v5.0.0) for real observational data
@@ -299,7 +368,7 @@ class DLDataReader(Component):
             self.process_type == ProcessType.Observation
             and int(self.data_format_version.split(".")[0].replace("v", "")) < 5
         ):
-            raise IOError(
+            raise OSError(
                 f"Provided ctapipe data format version is '{self.data_format_version}' (must be >= v.5.0.0 for Observation)."
             )
         # Check for real data processing that only a single file is provided.
@@ -314,10 +383,12 @@ class DLDataReader(Component):
             self.tel_trigger_table_path = "dl0/event/telescope/trigger"
             self.subarray_trigger_table_path = "dl0/event/subarray/trigger"
 
-        # Set up the subarray
-        self.subarray = SubarrayDescription.from_hdf(
-            self.first_file, focal_length_choice=self.focal_length_choice
-        )
+        # Set up the subarray using the already-open reference handle
+        with HDF5_LOCK:
+            self.subarray = SubarrayDescription.from_hdf(
+                self.files[self.first_file],
+                focal_length_choice=self.focal_length_choice,
+            )
         selected_tel_ids = None
         if self.allowed_tels is not None:
             selected_tel_ids = np.array(list(self.allowed_tels), dtype=np.int16)
@@ -377,12 +448,13 @@ class DLDataReader(Component):
                 f"but there are only {n_selected_tels} selected telescopes. "
                 "Select more telescopes or reduce min_telescopes."
             )
-        # Check that all files have compatible SubarrayDescriptions
+        # Check that all remaining files have compatible SubarrayDescriptions
         if self.subarray_check != "disabled":
-            for filename in list(self.files):
-                subarray = SubarrayDescription.from_hdf(
-                    filename, focal_length_choice=self.focal_length_choice
-                )
+            for filename, file_handle in list(self.files.items())[1:]:
+                with HDF5_LOCK:
+                    subarray = SubarrayDescription.from_hdf(
+                        file_handle, focal_length_choice=self.focal_length_choice
+                    )
                 # Filter subarray by selected telescopes
                 if selected_tel_ids is not None:
                     subarray = subarray.select_subarray(self.tel_ids)
@@ -398,14 +470,27 @@ class DLDataReader(Component):
                     message = f"Subarray description of file '{filename}' does not match the reference subarray description."
                     if self.skip_incompatible_files:
                         self.log.warning(f"Skipping '{filename}'. {message}")
+                        with HDF5_LOCK:
+                            if getattr(file_handle, "isopen", False):
+                                file_handle.close()
                         del self.files[filename]
                     else:
                         raise ValueError(message)
 
+        # Fast cached lookups used during initialization and batch generation
+        self._file_list = list(self.files.keys())
+        self._file_handles = list(self.files.values())
+        self._signal_url_set = {str(url) for url in self.input_url_signal}
+        self._tel_type_list = list(self.selected_telescopes.keys())
+        self._camera_types = [self._get_camera_type(t) for t in self._tel_type_list]
+        self._param_nodes = {}
+        self._tel_trigger_table = None
+        self._subarray_trigger_table = None
+
         # Set the telescope type and camera name as class attributes for mono mode for convenience
         # FIXME Make image mapper not a dict because we only need one since we do not select multiple telescope types for image/wvf reading
-        self.tel_type = list(self.selected_telescopes)[0]
-        self.cam_name = self._get_camera_type(self.tel_type)
+        self.tel_type = self._tel_type_list[0]
+        self.cam_name = self._camera_types[0]
         # Initialize the ImageMapper with the pixel positions and mapping settings
         # TODO: Find a better way for passing the configuration
         self.image_mappers = {}
@@ -437,10 +522,9 @@ class DLDataReader(Component):
 
         # Telescope pointings
         self.telescope_pointings = {}
-        self.tel_trigger_table, self.subarray_trigger_table = None, None
         if self.process_type == ProcessType.Observation:
             for tel_id in self.tel_ids:
-                with lock:
+                with HDF5_LOCK:
                     # Read the telescope pointing information from the dl0/dl1 monitoring tables.
                     # dl1 monitoring table has priority.
                     if self.files[self.first_file].__contains__(
@@ -463,26 +547,26 @@ class DLDataReader(Component):
                     ) and not self.files[self.first_file].__contains__(
                         f"/dl1/monitoring/telescope/pointing/tel_{tel_id:03d}"
                     ):
-                        raise IOError(
+                        raise OSError(
                             f"Telescope pointing information for telescope '{tel_id}' is not available "
                             f"in the dl0/dl1 monitoring tables of file '{self.first_file}'."
                         )
-        with lock:
-            self.tel_trigger_table = read_table(
-                self.files[self.first_file],
-                self.tel_trigger_table_path,
-            )
-            self.subarray_trigger_table = read_table(
-                self.files[self.first_file],
-                self.subarray_trigger_table_path,
-            )
-        # Image parameters (DL1b)
-        # Retrieve the column names for the DL1b parameter table
-        with lock:
-            self.dl1b_parameter_colnames = read_table(
-                self.files[self.first_file],
-                f"/dl1/event/telescope/parameters/tel_{self.tel_ids[0]:03d}",
-            ).colnames
+
+        # Image parameters (DL1b): read column names from node metadata without loading rows
+        first_fh = self.files[self.first_file]
+        param_node = None
+        with HDF5_LOCK:
+            for tel_id in self.tel_ids:
+                node_path = f"/dl1/event/telescope/parameters/tel_{tel_id:03d}"
+                if node_path in first_fh:
+                    param_node = first_fh.get_node(node_path)
+                    break
+            if param_node is None:
+                raise OSError(
+                    f"No DL1b parameter table found for selected telescopes {self.tel_ids} "
+                    f"in '{self.first_file}'."
+                )
+            self.dl1b_parameter_colnames = list(param_node.colnames)
 
         # Columns to keep in the example identifiers
         # This are the basic columns one need to do a
@@ -524,12 +608,15 @@ class DLDataReader(Component):
         # The sum of the weights of all examples stays the same.
         # The class weights are only computed when there are examples of both classes.
         self.class_weight = None
-        if self.process_type == ProcessType.Simulation:
-            if self.n_signal_events > 0 and self.n_bkg_events > 0:
-                self.class_weight = {
-                    0: (1.0 / self.n_bkg_events) * (self.get_n_events() / 2.0),
-                    1: (1.0 / self.n_signal_events) * (self.get_n_events() / 2.0),
-                }
+        if (
+            self.process_type == ProcessType.Simulation
+            and self.n_signal_events > 0
+            and self.n_bkg_events > 0
+        ):
+            self.class_weight = {
+                0: (1.0 / self.n_bkg_events) * (self.get_n_events() / 2.0),
+                1: (1.0 / self.n_signal_events) * (self.get_n_events() / 2.0),
+            }
 
     def _check_signal_background_particle_types(self):
         """
@@ -567,6 +654,103 @@ class DLDataReader(Component):
         elif self.mode == "stereo":
             return len(self.unique_example_identifiers)
 
+    @property
+    def tel_trigger_table(self):
+        """Lazy-loaded telescope trigger table from the reference file."""
+        if self._tel_trigger_table is None:
+            with HDF5_LOCK:
+                self._tel_trigger_table = read_table(
+                    self.files[self.first_file],
+                    self.tel_trigger_table_path,
+                )
+        return self._tel_trigger_table
+
+    @tel_trigger_table.setter
+    def tel_trigger_table(self, value):
+        self._tel_trigger_table = value
+
+    @property
+    def subarray_trigger_table(self):
+        """Lazy-loaded subarray trigger table from the reference file."""
+        if self._subarray_trigger_table is None:
+            with HDF5_LOCK:
+                self._subarray_trigger_table = read_table(
+                    self.files[self.first_file],
+                    self.subarray_trigger_table_path,
+                )
+        return self._subarray_trigger_table
+
+    @subarray_trigger_table.setter
+    def subarray_trigger_table(self, value):
+        self._subarray_trigger_table = value
+
+    def close_files(self) -> None:
+        """Close all open HDF5 file handles held by this reader."""
+        if hasattr(self, "_finalizer"):
+            self._finalizer()
+        if hasattr(self, "_param_nodes"):
+            self._param_nodes.clear()
+
+    def close(self) -> None:
+        """Alias for :meth:`close_files`."""
+        self.close_files()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close_files()
+        return False
+
+    def _read_dl1_image_index_table(self, file_handle, tel_id: int) -> Table:
+        """Read only key columns from the DL1 image table for ``force_dl1_lookup``."""
+        with HDF5_LOCK:
+            img_node = file_handle.get_node(
+                f"/dl1/event/telescope/images/tel_{tel_id:03d}"
+            )
+            dl1_tel_table = Table(
+                {
+                    "obs_id": img_node.col("obs_id"),
+                    "event_id": img_node.col("event_id"),
+                    "tel_id": img_node.col("tel_id"),
+                }
+            )
+        dl1_tel_table.add_column(
+            np.arange(len(dl1_tel_table)), name="table_index", index=0
+        )
+        return unique(dl1_tel_table, keys=["obs_id", "event_id", "tel_id"])
+
+    @staticmethod
+    def _array_pointing_from_sim_run(sim_run_table: Table) -> Table:
+        """Extract array pointing columns from an already-read simulation run table."""
+        return Table(
+            {
+                "obs_id": sim_run_table["obs_id"],
+                "pointing_altitude": sim_run_table["min_alt"],
+                "pointing_azimuth": sim_run_table["min_az"],
+            }
+        )
+
+    @staticmethod
+    def _filter_min_multiplicity(table: Table, min_count: int) -> Table:
+        """Keep only events with at least ``min_count`` rows using vectorized group counts."""
+        if min_count <= 1 or len(table) == 0:
+            return table
+        grouped = table.group_by(["obs_id", "event_id"])
+        counts = np.diff(grouped.groups.indices)
+        return grouped[np.repeat(counts >= min_count, counts)]
+
+    def _get_param_node(self, file_idx: int, tel_id: int):
+        """Return cached PyTables parameter node for ``(file_idx, tel_id)``."""
+        key = (file_idx, tel_id)
+        node = self._param_nodes.get(key)
+        if node is None:
+            node = self._file_handles[
+                file_idx
+            ].root.dl1.event.telescope.parameters._f_get_child(f"tel_{tel_id:03d}")
+            self._param_nodes[key] = node
+        return node
+
     def _construct_mono_example_identifiers(self):
         """
         Construct example identifiers for mono mode.
@@ -580,17 +764,21 @@ class DLDataReader(Component):
         for file_idx, (filename, f) in enumerate(self.files.items()):
             # Read the trigger table.
             trigger_table = read_table(f, self.subarray_trigger_table_path)
+            array_pointing = None
             if self.process_type == ProcessType.Simulation:
-                # Read simulation information for each observation
-                simulation_info.append(read_table(f, "/configuration/simulation/run"))
+                # Read simulation information once and reuse for array pointing
+                sim_run_table = read_table(f, "/configuration/simulation/run")
+                simulation_info.append(sim_run_table)
+                array_pointing = self._array_pointing_from_sim_run(sim_run_table)
                 # Construct the shower simulation table
                 simshower_table = read_table(f, "/simulation/event/subarray/shower")
                 # The shower simulation table is joined with the subarray trigger table.
-                trigger_table = join(
-                    left=trigger_table,
-                    right=simshower_table,
-                    keys=["obs_id", "event_id"],
-                )
+                if len(trigger_table) > 0 and len(simshower_table) > 0:
+                    trigger_table = join(
+                        left=trigger_table,
+                        right=simshower_table,
+                        keys=["obs_id", "event_id"],
+                    )
 
             # Construct the table containing all events.
             # First, the telescope tables are joined with the shower simulation
@@ -605,22 +793,12 @@ class DLDataReader(Component):
                     )
                     continue
                 tel_table = read_table(f, node_path)
+                if len(tel_table) == 0:
+                    continue
                 if self.force_dl1_lookup:
-                    # Read the DL1 image table
-                    dl1_tel_table = read_table(
-                        f,
-                        f"/dl1/event/telescope/images/tel_{tel_id:03d}",
-                    )
-                    # Keep only the columns needed for the join
-                    dl1_tel_table.keep_columns(["obs_id", "event_id", "tel_id"])
-                    # Add the table index to the DL1 image table
-                    dl1_tel_table.add_column(
-                        np.arange(len(dl1_tel_table)), name="table_index", index=0
-                    )
-                    # Unique the table to remove unwanted duplication
-                    dl1_tel_table = unique(
-                        dl1_tel_table, keys=["obs_id", "event_id", "tel_id"]
-                    )
+                    dl1_tel_table = self._read_dl1_image_index_table(f, int(tel_id))
+                    if len(dl1_tel_table) == 0:
+                        continue
                     # Join the DL1 image table with the DL1 parameter table
                     tel_table = join(
                         left=tel_table,
@@ -632,12 +810,16 @@ class DLDataReader(Component):
                     tel_table.add_column(
                         np.arange(len(tel_table)), name="table_index", index=0
                     )
+                if len(tel_table) == 0 or len(trigger_table) == 0:
+                    continue
                 # Join the telescope table with the trigger table
                 tel_table = join(
                     left=tel_table,
                     right=trigger_table,
                     keys=["obs_id", "event_id"],
                 )
+                if len(tel_table) == 0:
+                    continue
                 if self.process_type == ProcessType.Simulation:
                     # Add the spherical offsets w.r.t. to the telescope pointing
                     tel_pointing = self.get_tel_pointing(f, tel_id)
@@ -648,6 +830,8 @@ class DLDataReader(Component):
                     )
                     tel_table = self._transform_to_cam_coord_offsets(tel_table)
                 tel_tables.append(tel_table)
+            if not tel_tables:
+                continue
             events = vstack(tel_tables)
 
             # Initialize a boolean mask to True for all events
@@ -660,13 +844,13 @@ class DLDataReader(Component):
 
             # Apply the mask to filter events that are not fulfilling the quality criteria
             events = events[self.passes_quality_checks]
+            if len(events) == 0:
+                continue
 
             # Construct the example identifiers
             events.keep_columns(self.example_ids_keep_columns)
             if self.process_type == ProcessType.Simulation:
-                # Add the spherical offsets w.r.t. to the telescope pointing
-                array_pointing = self.get_array_pointing(f)
-                # Join the prediction table with the telescope pointing table
+                # Join the prediction table with the array pointing table
                 events = join(
                     left=events,
                     right=array_pointing,
@@ -677,11 +861,9 @@ class DLDataReader(Component):
                 events = self._transform_to_log_energy(events)
                 # Add the impact radius
                 events = self._transform_to_impact_radius(events)
-                # Add the true shower primary class to the table based on the filename
-                # is signal or background input file list
-                true_shower_primary_class = (
-                    1 if filename in self.input_url_signal else 0
-                )
+                # Add the true shower primary class to the table based on whether
+                # the filename is in the signal or background input file list
+                true_shower_primary_class = 1 if filename in self._signal_url_set else 0
                 events.add_column(
                     true_shower_primary_class, name="true_shower_primary_class"
                 )
@@ -693,30 +875,39 @@ class DLDataReader(Component):
             example_identifiers.append(events)
 
         # Construct the example identifiers for all files
-        self.example_identifiers = vstack(example_identifiers)
+        self.example_identifiers = (
+            vstack(example_identifiers) if example_identifiers else Table()
+        )
         # Subclasses can label or select the examples (e.g. DLTriggerReader).
-        self.example_identifiers = self._process_example_identifiers(
-            self.example_identifiers
-        )
-
-        self.example_identifiers.sort(
-            ["file_index", "obs_id", "event_id", "tel_id", "tel_type_id"]
-        )
+        if len(self.example_identifiers) > 0:
+            self.example_identifiers = self._process_example_identifiers(
+                self.example_identifiers
+            )
+            self.example_identifiers.sort(
+                ["file_index", "obs_id", "event_id", "tel_id", "tel_type_id"]
+            )
         # Construct simulation information for all files
         if self.process_type == ProcessType.Simulation:
-            self.simulation_info = vstack(simulation_info)
-            self.n_signal_events = np.count_nonzero(
-                self.example_identifiers[self.class_column] == 1
+            self.simulation_info = (
+                vstack(simulation_info) if simulation_info else Table()
             )
-            self.n_bkg_events = np.count_nonzero(
-                self.example_identifiers[self.class_column] == 0
-            )
+            if len(self.example_identifiers) > 0:
+                self.n_signal_events = np.count_nonzero(
+                    self.example_identifiers[self.class_column] == 1
+                )
+                self.n_bkg_events = np.count_nonzero(
+                    self.example_identifiers[self.class_column] == 0
+                )
+            else:
+                self.n_signal_events = 0
+                self.n_bkg_events = 0
         # Add index column to the example identifiers to later retrieve batches
         # using the loc functionality
         self.example_identifiers.add_column(
             np.arange(len(self.example_identifiers)), name="index", index=0
         )
         self.example_identifiers.add_index("index")
+        self._build_mono_numpy_index()
 
     def _construct_stereo_example_identifiers(self):
         """
@@ -730,48 +921,46 @@ class DLDataReader(Component):
         """
         # Extend the columns to keep in the example identifiers
         self.example_ids_keep_columns.extend(["hillas_intensity"])
+        self.min_telescopes_of_type.attach_subarray(self.subarray)
         simulation_info, example_identifiers = [], []
         for file_idx, (filename, f) in enumerate(self.files.items()):
             # Read the trigger table.
             trigger_table = read_table(f, self.subarray_trigger_table_path)
+            array_pointing = None
             if self.process_type == ProcessType.Simulation:
-                # Read simulation information for each observation
+                # Read simulation information once and reuse for array pointing
                 simulation_info_table = read_table(f, "/configuration/simulation/run")
-                # Append the simulation information to the list of simulation information
                 simulation_info.append(simulation_info_table)
+                array_pointing = self._array_pointing_from_sim_run(
+                    simulation_info_table
+                )
                 # Construct the shower simulation table
                 simshower_table = read_table(f, "/simulation/event/subarray/shower")
                 # The shower simulation table is joined with the subarray trigger table.
-                trigger_table = join(
-                    left=trigger_table,
-                    right=simshower_table,
-                    keys=["obs_id", "event_id"],
-                )
+                if len(trigger_table) > 0 and len(simshower_table) > 0:
+                    trigger_table = join(
+                        left=trigger_table,
+                        right=simshower_table,
+                        keys=["obs_id", "event_id"],
+                    )
             events = []
             for tel_type_id, tel_type in enumerate(self.selected_telescopes):
                 table_per_type = []
+                min_tel_type = self.min_telescopes_of_type.tel[tel_type]
                 for tel_id in self.selected_telescopes[tel_type]:
-                    # The telescope table is joined with the selected and merged table.
-                    tel_table = read_table(
-                        f,
-                        f"/dl1/event/telescope/parameters/tel_{tel_id:03d}",
-                    )
+                    node_path = f"/dl1/event/telescope/parameters/tel_{tel_id:03d}"
+                    if node_path not in f:
+                        self.log.warning(
+                            f"Telescope {tel_id:03d} not found in '{filename}'. Skipping it."
+                        )
+                        continue
+                    tel_table = read_table(f, node_path)
+                    if len(tel_table) == 0:
+                        continue
                     if self.force_dl1_lookup:
-                        # Read the DL1 image table
-                        dl1_tel_table = read_table(
-                            f,
-                            f"/dl1/event/telescope/images/tel_{tel_id:03d}",
-                        )
-                        # Keep only the columns needed for the join
-                        dl1_tel_table.keep_columns(["obs_id", "event_id", "tel_id"])
-                        # Add the table index to the DL1 image table
-                        dl1_tel_table.add_column(
-                            np.arange(len(dl1_tel_table)), name="table_index", index=0
-                        )
-                        # Unique the table to remove unwanted duplication
-                        dl1_tel_table = unique(
-                            dl1_tel_table, keys=["obs_id", "event_id", "tel_id"]
-                        )
+                        dl1_tel_table = self._read_dl1_image_index_table(f, int(tel_id))
+                        if len(dl1_tel_table) == 0:
+                            continue
                         # Join the DL1 image table with the DL1 parameter table
                         tel_table = join(
                             left=tel_table,
@@ -783,19 +972,22 @@ class DLDataReader(Component):
                         tel_table.add_column(
                             np.arange(len(tel_table)), name="table_index", index=0
                         )
-                    # Initialize a boolean mask to True for all events
-                    passes_quality_checks = np.ones(len(tel_table), dtype=bool)
                     # Quality selection based on the dl1b parameter and MC shower simulation tables
                     if self.quality_query:
                         passes_quality_checks = self.quality_query.get_table_mask(
                             tel_table
                         )
+                        tel_table = tel_table[passes_quality_checks]
+                    if len(tel_table) == 0 or len(trigger_table) == 0:
+                        continue
                     # Merge the telescope table with the trigger table
                     merged_table = join(
-                        left=tel_table[passes_quality_checks],
+                        left=tel_table,
                         right=trigger_table,
                         keys=["obs_id", "event_id"],
                     )
+                    if len(merged_table) == 0:
+                        continue
                     if self.process_type == ProcessType.Simulation:
                         tel_pointing = self.get_tel_pointing(f, tel_id)
                         merged_table = join(
@@ -807,45 +999,38 @@ class DLDataReader(Component):
                             merged_table
                         )
                     table_per_type.append(merged_table)
+                if not table_per_type:
+                    continue
                 table_per_type = vstack(table_per_type)
                 table_per_type.keep_columns(self.example_ids_keep_columns)
                 # Apply the multiplicity cut based on the telescope type
-                table_per_type = table_per_type.group_by(["obs_id", "event_id"])
-
-                def _multiplicity_cut_tel_type(table, key_colnames):
-                    self.min_telescopes_of_type.attach_subarray(self.subarray)
-                    return len(table) >= self.min_telescopes_of_type.tel[tel_type]
-
-                table_per_type = table_per_type.groups.filter(
-                    _multiplicity_cut_tel_type
+                table_per_type = self._filter_min_multiplicity(
+                    table_per_type, min_tel_type
                 )
-
+                if len(table_per_type) == 0:
+                    continue
                 table_per_type.add_column(tel_type_id, name="tel_type_id", index=3)
                 events.append(table_per_type)
+            if not events:
+                continue
             events = vstack(events)
             # Apply the multiplicity cut based on the subarray
-            events = events.group_by(["obs_id", "event_id"])
-
-            def _multiplicity_cut_subarray(table, key_colnames):
-                return len(table) >= self.min_telescopes
-
-            events = events.groups.filter(_multiplicity_cut_subarray)
+            events = self._filter_min_multiplicity(events, self.min_telescopes)
+            if len(events) == 0:
+                continue
             events.add_column(file_idx, name="file_index", index=0)
             if self.process_type == ProcessType.Simulation:
                 # Add the logarithm of the true energy in TeV
                 events = self._transform_to_log_energy(events)
                 # Add the impact radius
                 events = self._transform_to_impact_radius(events)
-                # Add the true shower primary class to the table based on the filename
-                # is signal or background input file list
-                true_shower_primary_class = (
-                    1 if filename in self.input_url_signal else 0
-                )
+                # Add the true shower primary class to the table based on whether
+                # the filename is in the signal or background input file list
+                true_shower_primary_class = 1 if filename in self._signal_url_set else 0
                 events.add_column(
                     true_shower_primary_class, name="true_shower_primary_class"
                 )
-                array_pointing = self.get_array_pointing(f)
-                # Join the prediction table with the telescope pointing table
+                # Join the prediction table with the array pointing table
                 events = join(
                     left=events,
                     right=array_pointing,
@@ -856,39 +1041,49 @@ class DLDataReader(Component):
             example_identifiers.append(events)
 
         # Construct the example identifiers for all files
-        self.example_identifiers = vstack(example_identifiers)
-        # Events are identified by (obs_id, event_id, file_index). The pair
-        # (obs_id, event_id) alone is not unique across files, e.g. signal and
-        # background productions can share run numbers and event IDs.
-        self.example_identifiers.sort(
-            ["obs_id", "event_id", "file_index", "tel_id", "tel_type_id"]
+        self.example_identifiers = (
+            vstack(example_identifiers) if example_identifiers else Table()
         )
-        self.example_identifiers_grouped = self.example_identifiers.group_by(
-            ["obs_id", "event_id", "file_index"]
-        )
-        # Unique example identifiers by events
-        self.unique_example_identifiers = unique(
-            self.example_identifiers, keys=["obs_id", "event_id", "file_index"]
-        )
-        self.unique_example_identifiers.remove_columns(
-            ["table_index", "tel_type_id", "tel_id", "hillas_intensity"]
-        )
+        if len(self.example_identifiers) > 0:
+            # Events are identified by (obs_id, event_id, file_index). The pair
+            # (obs_id, event_id) alone is not unique across files, e.g. signal and
+            # background productions can share run numbers and event IDs.
+            self.example_identifiers.sort(
+                ["obs_id", "event_id", "file_index", "tel_id", "tel_type_id"]
+            )
+            self.example_identifiers_grouped = self.example_identifiers.group_by(
+                ["obs_id", "event_id", "file_index"]
+            )
+            # Unique example identifiers by events
+            self.unique_example_identifiers = unique(
+                self.example_identifiers, keys=["obs_id", "event_id", "file_index"]
+            )
+            self.unique_example_identifiers.remove_columns(
+                ["table_index", "tel_type_id", "tel_id", "hillas_intensity"]
+            )
+        else:
+            self.example_identifiers_grouped = None
+            self.unique_example_identifiers = Table()
         # Construct simulation information for all files
         if self.process_type == ProcessType.Simulation:
-            self.simulation_info = vstack(simulation_info)
-            self.n_signal_events = np.count_nonzero(
-                self.unique_example_identifiers["true_shower_primary_class"] == 1
+            self.simulation_info = (
+                vstack(simulation_info) if simulation_info else Table()
             )
-            if self.input_url_background:
-                self.n_bkg_events = np.count_nonzero(
-                    self.unique_example_identifiers["true_shower_primary_class"] == 0
+            if len(self.unique_example_identifiers) > 0:
+                self.n_signal_events = np.count_nonzero(
+                    self.unique_example_identifiers["true_shower_primary_class"] == 1
                 )
+                if self.input_url_background:
+                    self.n_bkg_events = np.count_nonzero(
+                        self.unique_example_identifiers["true_shower_primary_class"]
+                        == 0
+                    )
+                else:
+                    self.n_bkg_events = 0
             else:
+                self.n_signal_events = 0
                 self.n_bkg_events = 0
-        # Workaround for the missing multicolumn indexing in astropy:
-        # Need this PR https://github.com/astropy/astropy/pull/15826
-        # waiting astropy v7.1.0
-        # self.example_identifiers.add_index(["obs_id", "event_id"])
+        self._build_stereo_numpy_index()
 
     def get_tel_pointing(self, file, tel_id) -> Table:
         """
@@ -1003,6 +1198,14 @@ class DLDataReader(Component):
         table : astropy.table.Table
             A Table with the spherical offsets and the angular separation added as new columns.
         """
+        if len(table) == 0:
+            for col in (
+                "cam_coord_offset_x",
+                "cam_coord_offset_y",
+                "cam_coord_distance",
+            ):
+                table.add_column(Column([], dtype=np.float64, unit=u.m), name=col)
+            return table
         # Get the telescope ID from the table
         tel_id = table["tel_id"][0]
         # Set the telescope pointing
@@ -1058,6 +1261,10 @@ class DLDataReader(Component):
         table : astropy.table.Table
             A Table with the spherical offsets and the angular separation added as new columns.
         """
+        if len(table) == 0:
+            for col in ("fov_lon", "fov_lat", "angular_separation"):
+                table.add_column(Column([], dtype=np.float64, unit=u.deg), name=col)
+            return table
         # Set the AltAz frame with the reference location and time
         altaz = AltAz(
             location=self.subarray.reference_location,
@@ -1092,6 +1299,143 @@ class DLDataReader(Component):
         table.add_column(angular_separation, name="angular_separation")
         return table
 
+    def _build_mono_numpy_index(self) -> None:
+        """Build contiguous NumPy column arrays for zero-overhead mono batch slicing."""
+        self._mono_col_names = list(self.example_identifiers.colnames)
+        self._mono_col_specs = {}
+        for name in self._mono_col_names:
+            col = self.example_identifiers[name]
+            if isinstance(col, Column):
+                self._mono_col_specs[name] = (
+                    np.ascontiguousarray(col.data),
+                    col.unit,
+                    False,
+                )
+            else:
+                self._mono_col_specs[name] = (col, None, True)
+
+        n = len(self.example_identifiers)
+        if n > 0:
+            self._mono_file_index = np.asarray(
+                self.example_identifiers["file_index"], dtype=np.int64
+            )
+            self._mono_table_index = np.asarray(
+                self.example_identifiers["table_index"], dtype=np.int64
+            )
+            self._mono_tel_type_id = np.asarray(
+                self.example_identifiers["tel_type_id"], dtype=np.int64
+            )
+            self._mono_tel_id = np.asarray(
+                self.example_identifiers["tel_id"], dtype=np.int64
+            )
+        else:
+            empty_i64 = np.empty(0, dtype=np.int64)
+            self._mono_file_index = empty_i64
+            self._mono_table_index = empty_i64
+            self._mono_tel_type_id = empty_i64
+            self._mono_tel_id = empty_i64
+
+    def _build_stereo_numpy_index(self) -> None:
+        """Build dense ``(n_events, n_tels)`` NumPy arrays for zero-copy stereo batching."""
+        slots = [
+            (tel_type_id, int(tel_id))
+            for tel_type_id, tel_type in enumerate(self._tel_type_list)
+            for tel_id in sorted(int(t) for t in self.selected_telescopes[tel_type])
+        ]
+        self._stereo_slots = slots
+        self._stereo_n_tels = len(slots)
+        self._stereo_slot_tel_type_id = np.array([s[0] for s in slots], dtype=np.int64)
+        self._stereo_slot_tel_id = np.array([s[1] for s in slots], dtype=np.int64)
+        self._stereo_col_names = list(self.example_identifiers.colnames)
+        self._stereo_col_specs = {}
+
+        n_events = len(self.unique_example_identifiers)
+        if n_events == 0:
+            self._stereo_file_index = np.empty(0, dtype=np.int64)
+            self._stereo_table_index = np.empty(
+                (0, self._stereo_n_tels), dtype=np.int64
+            )
+            return
+
+        grp_indices = self.example_identifiers_grouped.groups.indices
+        first_rows = grp_indices[:-1]
+        counts = np.diff(grp_indices)
+        row_ev = np.repeat(np.arange(n_events, dtype=np.intp), counts)
+        slot_lookup = {slot: idx for idx, slot in enumerate(slots)}
+        row_slot = np.fromiter(
+            (
+                slot_lookup[(int(tt), int(tid))]
+                for tt, tid in zip(
+                    self.example_identifiers["tel_type_id"],
+                    self.example_identifiers["tel_id"],
+                )
+            ),
+            dtype=np.intp,
+            count=len(self.example_identifiers),
+        )
+
+        self._stereo_file_index = np.asarray(
+            self.example_identifiers["file_index"], dtype=np.int64
+        )[first_rows]
+        table_idx_mat = np.full((n_events, self._stereo_n_tels), -1, dtype=np.int64)
+        table_idx_mat[row_ev, row_slot] = np.asarray(
+            self.example_identifiers["table_index"], dtype=np.int64
+        )
+        self._stereo_table_index = table_idx_mat
+
+        event_level_names = set(self.unique_example_identifiers.colnames)
+        for name in self._stereo_col_names:
+            col = self.example_identifiers[name]
+            unit = col.unit if isinstance(col, Column) else None
+            if name == "table_index":
+                self._stereo_col_specs[name] = ("tel_mat", table_idx_mat, unit, False)
+            elif name == "tel_type_id":
+                self._stereo_col_specs[name] = (
+                    "slot_const",
+                    self._stereo_slot_tel_type_id,
+                    unit,
+                    False,
+                )
+            elif name == "tel_id":
+                self._stereo_col_specs[name] = (
+                    "slot_const",
+                    self._stereo_slot_tel_id,
+                    unit,
+                    False,
+                )
+            elif name == "hillas_intensity":
+                arr = np.asarray(col.data)
+                mat = np.zeros((n_events, self._stereo_n_tels), dtype=arr.dtype)
+                mat[row_ev, row_slot] = arr
+                self._stereo_col_specs[name] = ("tel_mat", mat, unit, False)
+            elif name in event_level_names:
+                if isinstance(col, Column):
+                    ev_arr = np.ascontiguousarray(col.data[first_rows])
+                    self._stereo_col_specs[name] = ("event", ev_arr, unit, False)
+                else:
+                    self._stereo_col_specs[name] = (
+                        "event",
+                        col[first_rows],
+                        None,
+                        True,
+                    )
+            else:
+                if isinstance(col, Column):
+                    arr = np.asarray(col.data)
+                    mat = np.broadcast_to(
+                        arr[first_rows][:, None], (n_events, self._stereo_n_tels)
+                    ).copy()
+                    mat[row_ev, row_slot] = arr
+                    self._stereo_col_specs[name] = ("tel_mat", mat, unit, False)
+                else:
+                    # Mixin fallback: materialize row-0 per event into object array
+                    mat = np.broadcast_to(
+                        np.asarray(col[first_rows])[:, None],
+                        (n_events, self._stereo_n_tels),
+                    ).copy()
+                    mat[row_ev, row_slot] = np.asarray(col)
+                    self._stereo_col_specs[name] = ("tel_mat", mat, None, True)
+
     def get_parameters(self, batch, parameter_list=None) -> Dict:
         """
         Retrieve a dictionary of existing DL1b parameters for a given batch.
@@ -1111,169 +1455,449 @@ class DLDataReader(Component):
         if not parameter_list:
             parameter_list = self.dl1b_parameter_colnames
 
-        param_dict = {param: [] for param in parameter_list}
-        initialized = False
-        available_params = set()
+        n_rows = len(batch)
+        if n_rows == 0:
+            available_params = set(self.dl1b_parameter_colnames)
+            selected = [p for p in parameter_list if p in available_params]
+            if parameter_list != selected:
+                self.log.warning("The parameter list does not match with the output.")
+            return {param: [] for param in selected}
 
-        for file_idx, table_idx, tel_id in batch.iterrows(
-            "file_index", "table_index", "tel_id"
-        ):
-            filename = list(self.files)[file_idx]
-            tel_table = f"tel_{tel_id:03d}"
+        file_indices = np.asarray(batch["file_index"], dtype=np.int64)
+        table_indices = np.asarray(batch["table_index"], dtype=np.int64)
+        tel_ids = np.asarray(batch["tel_id"], dtype=np.int64)
+        active_mask = table_indices >= 0
 
-            with lock:
-                child = self.files[
-                    filename
-                ].root.dl1.event.telescope.parameters._f_get_child(tel_table)
+        # Determine available columns from the first active node (or fallback to reference colnames)
+        available_params = None
+        if np.any(active_mask):
+            first_active = int(np.flatnonzero(active_mask)[0])
+            with HDF5_LOCK:
+                first_node = self._get_param_node(
+                    int(file_indices[first_active]), int(tel_ids[first_active])
+                )
+                available_params = set(first_node.dtype.names)
+        else:
+            available_params = set(self.dl1b_parameter_colnames)
 
-                if not initialized:
-                    available_params = set(child.dtype.names)
-                    param_dict = {
-                        param: []
-                        for param in parameter_list
-                        if param in available_params
-                    }
-                    initialized = True
-
-                row = child[table_idx]
-
-                for param in param_dict:
-                    param_dict[param].append(row[param])
-
-        if parameter_list != list(param_dict.keys()):
+        selected_params = [p for p in parameter_list if p in available_params]
+        if parameter_list != selected_params:
             self.log.warning("The parameter list does not match with the output.")
+        if not selected_params:
+            return {}
 
-        return param_dict
+        # Initialize output arrays using column dtypes from a representative node
+        rep_node = None
+        if np.any(active_mask):
+            first_active = int(np.flatnonzero(active_mask)[0])
+            rep_node = self._get_param_node(
+                int(file_indices[first_active]), int(tel_ids[first_active])
+            )
+        else:
+            # Find any existing param node on the first file to match column dtypes
+            first_fh = self._file_handles[0]
+            with HDF5_LOCK:
+                for tid in self.tel_ids:
+                    path = f"/dl1/event/telescope/parameters/tel_{int(tid):03d}"
+                    if path in first_fh:
+                        rep_node = first_fh.get_node(path)
+                        break
+
+        out_arrays = {}
+        for param in selected_params:
+            dtype = (
+                rep_node.dtype.fields[param][0] if rep_node is not None else np.float64
+            )
+            base_dtype = dtype.subdtype[0] if dtype.subdtype is not None else dtype
+            shape = (n_rows,) + (dtype.shape if dtype.shape else ())
+            if np.issubdtype(base_dtype, np.floating):
+                out_arrays[param] = np.full(shape, np.nan, dtype=base_dtype)
+            elif np.issubdtype(base_dtype, np.bool_):
+                out_arrays[param] = np.zeros(shape, dtype=bool)
+            else:
+                out_arrays[param] = np.zeros(shape, dtype=base_dtype)
+
+        for file_idx, tel_id, sorted_tidx, batch_pos in _group_by_file_and_tel(
+            file_indices, tel_ids, table_indices, active_mask=active_mask
+        ):
+            with HDF5_LOCK:
+                node = self._get_param_node(file_idx, tel_id)
+                rows = node.read_coordinates(sorted_tidx)
+            for param in selected_params:
+                out_arrays[param][batch_pos] = rows[param]
+
+        return {param: out_arrays[param].tolist() for param in selected_params}
+
+    def _load_features_for_rows(
+        self,
+        file_indices: np.ndarray,
+        table_indices: np.ndarray,
+        tel_type_ids: np.ndarray,
+        tel_ids: np.ndarray,
+        active_mask: np.ndarray | None = None,
+        batch_cols: dict | None = None,
+    ) -> list[tuple[str, np.ndarray, int]]:
+        """
+        Subclasses may override this method to load features directly from NumPy
+        index arrays without building intermediate row-by-row Python loops.
+        Returns a list of ``(column_name, array, insert_index)``.
+        """
+        raise NotImplementedError
+
+    @staticmethod
+    def _assemble_batch_table(
+        col_items: list[tuple[str, object]],
+        feature_specs: list[tuple[str, np.ndarray, int]],
+    ) -> Table:
+        """Assemble an Astropy ``Table`` without copying the loaded feature arrays."""
+        items = list(col_items)
+        for name, arr, insert_idx in feature_specs:
+            pos = min(insert_idx, len(items))
+            items.insert(pos, (name, Column(arr, name=name, copy=False)))
+        return Table(dict(items), copy=False)
+
+    def _slice_mono_columns(
+        self, idx: np.ndarray, columns=None
+    ) -> list[tuple[str, object]]:
+        col_names = self._mono_col_names if columns is None else columns
+        items = []
+        for name in col_names:
+            arr, unit, is_mixin = self._mono_col_specs[name]
+            sliced = arr[idx]
+            if is_mixin:
+                items.append((name, sliced))
+            else:
+                items.append((name, Column(sliced, name=name, unit=unit, copy=False)))
+        return items
 
     def generate_mono_batch(self, batch_indices) -> Table:
         """
         Generate a batch of events for mono mode.
 
-        This method generates a batch of examples for the mono mode of operation.
-        It retrieves the DL1b parameters and other relevant data for the specified
-        batch indices and constructs a dictionary of input features optionally with
-        a table of DL1b parameters.
-
         Parameters
         ----------
         batch_indices : list of int
             List of indices specifying the examples to include in the batch.
-        dl1b_parameter_list : list of str, optional
-            List of DL1b parameter names to include in the output table. If ``None``,
-            no DL1b parameters are included.
 
         Returns
         -------
-        dict
-            Dictionary containing the input features for the batch. The keys are
-            the feature names and the values are the corresponding data arrays.
         Table
-            Table containing the DL1b parameters for the batch. The columns are
-            the specified DL1b parameters and the rows correspond to the examples
-            in the batch.
+            Table containing the metadata columns and loaded features for the batch.
         """
-        # Check that the batch generation call is consistent with the mode
         if self.mode != "mono":
             raise ValueError("Mono batch generation is not supported in stereo mode.")
-        # Retrieve the batch from the example identifiers via indexing
-        batch = self.example_identifiers.loc[batch_indices]
-        # If the batch is a single event loc returns a Rows object and not a Table.
-        # Convert the batch to a Table in order to append the features later
-        if not isinstance(batch, Table):
-            batch = Table(rows=batch)
-        # Append the features from child classes to the batch
-        batch = self._append_features(batch)
-        return batch
+        idx = np.atleast_1d(np.asarray(batch_indices, dtype=np.intp))
+        col_items = self._slice_mono_columns(idx)
+
+        # Fallback if an external custom subclass only implements _append_features
+        if type(self)._load_features_for_rows is DLDataReader._load_features_for_rows:
+            return self._append_features(Table(dict(col_items), copy=False))
+
+        batch_cols = {
+            name: col.data if isinstance(col, Column) else col
+            for name, col in col_items
+        }
+        feature_specs = self._load_features_for_rows(
+            self._mono_file_index[idx],
+            self._mono_table_index[idx],
+            self._mono_tel_type_id[idx],
+            self._mono_tel_id[idx],
+            active_mask=None,
+            batch_cols=batch_cols,
+        )
+        return self._assemble_batch_table(col_items, feature_specs)
+
+    def _slice_stereo_flat_columns(
+        self, ev_idx: np.ndarray, columns=None
+    ) -> tuple[
+        list[tuple[str, object]], np.ndarray, np.ndarray, np.ndarray, np.ndarray
+    ]:
+        b_size = len(ev_idx)
+        n_tels = self._stereo_n_tels
+        col_names = self._stereo_col_names if columns is None else columns
+        items = []
+        for name in col_names:
+            kind, arr, unit, is_mixin = self._stereo_col_specs[name]
+            if kind == "event":
+                if is_mixin:
+                    sliced = arr[np.repeat(ev_idx, n_tels)]
+                else:
+                    sliced = np.repeat(arr[ev_idx], n_tels)
+            elif kind == "slot_const":
+                sliced = np.tile(arr, b_size)
+            else:  # "tel_mat"
+                sliced = arr[ev_idx].reshape(b_size * n_tels, *arr.shape[2:])
+
+            if is_mixin:
+                items.append((name, sliced))
+            else:
+                items.append((name, Column(sliced, name=name, unit=unit, copy=False)))
+
+        file_idx_flat = np.repeat(self._stereo_file_index[ev_idx], n_tels)
+        table_idx_flat = self._stereo_table_index[ev_idx].reshape(-1)
+        tel_type_flat = np.tile(self._stereo_slot_tel_type_id, b_size)
+        tel_id_flat = np.tile(self._stereo_slot_tel_id, b_size)
+        return items, file_idx_flat, table_idx_flat, tel_type_flat, tel_id_flat
 
     def generate_stereo_batch(self, batch_indices) -> Table:
         """
         Generate a batch of events for stereo mode.
 
-        This method generates a batch of stereo examples based on the provided batch indices.
-        It retrieves the DL1b parameters for the selected events and telescopes, and constructs
-        the input data and labels for the batch.
-
         Parameters
         ----------
         batch_indices : list of int
             List of indices specifying the examples to include in the batch.
-        dl1b_parameter_list : list of str, optional
-            List of DL1b parameter names to include in the feature dictionary. If ``None``,
-            no DL1b parameters are included.
 
         Returns
         -------
-        dict
-            Dictionary containing the feature for the batch. The keys are the parameter names
-            and the values are the corresponding data arrays.
         Table
-            Table containing the labels and additional information for the batch examples.
+            Table containing the metadata columns, padded missing telescopes, and
+            loaded features for the batch examples.
         """
-        # Check that the batch generation call is consistent with the mode
         if self.mode != "stereo":
             raise ValueError("Stereo batch generation is not supported in mono mode.")
-        # Retrieve the batch from the example identifiers via group by
-        # Workaround for the missing multicolumn indexing in astropy:
-        # Need this PR https://github.com/astropy/astropy/pull/15826
-        # waiting astropy v7.1.0
-        # Once available, the batch_generation can be shared with "mono"
-        batch = self.example_identifiers_grouped.groups[batch_indices]
-        # This may returns a Rows object and not a Table if the batch is a single event.
-        # Convert the batch to a Table in order to append the features later
-        if not isinstance(batch, Table):
-            batch = Table(rows=batch)
-        # Append the features from child classes to the batch
-        batch = self._append_features(batch)
-        # Add blank inputs for missing telescopes in the batch
-        if self.process_type == ProcessType.Simulation:
-            batch_grouped = batch.group_by(
-                ["obs_id", "event_id", "file_index", "true_shower_primary_class"]
-            )
-        elif self.process_type == ProcessType.Observation:
-            batch_grouped = batch.group_by(["obs_id", "event_id", "file_index"])
-        for group_element in batch_grouped.groups:
-            for tel_type_id, tel_type in enumerate(self.selected_telescopes):
-                if "features" in group_element.colnames:
-                    blank_input = np.zeros(self.input_shape[tel_type][1:])
-                if "mono_feature_vectors" in group_element.colnames:
-                    blank_mono_feature_vectors = np.zeros(
-                        group_element["mono_feature_vectors"][0].shape
-                    )
-                if "stereo_feature_vectors" in group_element.colnames:
-                    blank_stereo_feature_vectors = np.zeros(
-                        group_element["stereo_feature_vectors"][0].shape
-                    )
-                for tel_id in self.selected_telescopes[tel_type]:
-                    # Check if the telescope is missing in the batch
-                    if tel_id not in group_element["tel_id"]:
-                        blank_input_row = group_element.copy()[0]
-                        blank_input_row["table_index"] = -1
-                        blank_input_row["tel_type_id"] = tel_type_id
-                        blank_input_row["tel_id"] = tel_id
-                        blank_input_row["hillas_intensity"] = 0.0
-                        if "features" in group_element.colnames:
-                            blank_input_row["features"] = blank_input
-                        if "mono_feature_vectors" in group_element.colnames:
-                            blank_input_row["mono_feature_vectors"] = (
-                                blank_mono_feature_vectors
-                            )
-                        if "stereo_feature_vectors" in group_element.colnames:
-                            blank_input_row["stereo_feature_vectors"] = (
-                                blank_stereo_feature_vectors
-                            )
-                        batch.add_row(blank_input_row)
-        # Sort the batch with the new rows of blank inputs
-        batch.sort(["obs_id", "event_id", "file_index", "tel_type_id", "tel_id"])
-        return batch
+        ev_idx = np.sort(np.atleast_1d(np.asarray(batch_indices, dtype=np.intp)))
+        col_items, file_idx_flat, table_idx_flat, tel_type_flat, tel_id_flat = (
+            self._slice_stereo_flat_columns(ev_idx)
+        )
 
-    def __destructor(self):
-        """Destructor to ensure all opened HDF5 files are properly closed."""
-        if hasattr(
-            self, "files"
-        ):  # Ensure self.files exists before attempting to close
-            for file_name in list(self.files.keys()):
-                if self.files[file_name].isopen:  # Check if file is still open
-                    self.files[file_name].close()
+        # Fallback if an external custom subclass only implements _append_features
+        if type(self)._load_features_for_rows is DLDataReader._load_features_for_rows:
+            active = table_idx_flat >= 0
+            active_items = [(name, col[active]) for name, col in col_items]
+            batch = self._append_features(Table(dict(active_items), copy=False))
+            # Pad missing telescopes if subclass only implemented _append_features
+            if not np.all(active):
+                b_size = len(ev_idx)
+                n_tels = self._stereo_n_tels
+                active_pos = np.flatnonzero(active)
+                for feat_name in (
+                    "features",
+                    "mono_feature_vectors",
+                    "stereo_feature_vectors",
+                ):
+                    if feat_name in batch.colnames:
+                        src = np.asarray(batch[feat_name].data)
+                        buf = np.zeros(
+                            (b_size * n_tels, *src.shape[1:]), dtype=src.dtype
+                        )
+                        buf[active_pos] = src
+                        col_items_with_feat = list(col_items)
+                        idx_pos = batch.colnames.index(feat_name)
+                        col_items_with_feat.insert(
+                            min(idx_pos, len(col_items_with_feat)),
+                            (feat_name, Column(buf, name=feat_name, copy=False)),
+                        )
+                        return Table(dict(col_items_with_feat), copy=False)
+            return batch
+
+        batch_cols = {
+            name: col.data if isinstance(col, Column) else col
+            for name, col in col_items
+        }
+        active_mask = table_idx_flat >= 0
+        feature_specs = self._load_features_for_rows(
+            file_idx_flat,
+            table_idx_flat,
+            tel_type_flat,
+            tel_id_flat,
+            active_mask=active_mask,
+            batch_cols=batch_cols,
+        )
+        return self._assemble_batch_table(col_items, feature_specs)
+
+    def generate_batch_dict(self, batch_indices, columns=None) -> dict[str, np.ndarray]:
+        """
+        Generate a batch directly as a dictionary of NumPy arrays without creating
+        an intermediate ``astropy.table.Table``.
+
+        In ``mono`` mode, arrays have leading axis ``(B, ...)``.
+        In ``stereo`` mode, event-level columns have shape ``(B,)``, telescope-level
+        columns have shape ``(B, N_tel)``, and feature tensors have shape
+        ``(B, N_tel, *feat_shape)``.
+        """
+        feature_names = (
+            "features",
+            "mono_feature_vectors",
+            "stereo_feature_vectors",
+        )
+        helper_cols = (
+            "obs_id",
+            "event_id",
+            "window_start",
+            "trigger_mask",
+            "sector_index",
+        )
+
+        if self.mode == "mono":
+            idx = np.atleast_1d(np.asarray(batch_indices, dtype=np.intp))
+            if columns is None:
+                col_names = self._mono_col_names
+                requested_features = None
+                need_features = True
+            else:
+                col_list = list(columns)
+                requested_features = {c for c in col_list if c in feature_names}
+                need_features = bool(requested_features)
+                col_names = [c for c in col_list if c not in feature_names]
+                for name in col_names:
+                    if name not in self._mono_col_specs:
+                        raise KeyError(name)
+
+            result = {}
+            for name in col_names:
+                arr, _, is_mixin = self._mono_col_specs[name]
+                sliced = arr[idx]
+                result[name] = np.asarray(sliced) if is_mixin else sliced
+
+            if not need_features:
+                return result
+
+            if (
+                type(self)._load_features_for_rows
+                is DLDataReader._load_features_for_rows
+            ):
+                tbl = self.generate_mono_batch(idx)
+                for name in tbl.colnames:
+                    if name not in result and (
+                        requested_features is None or name in requested_features
+                    ):
+                        result[name] = np.asarray(tbl[name].data)
+                ordered = (
+                    [c for c in tbl.colnames if c in result]
+                    if columns is None
+                    else col_list
+                )
+                return {c: result[c] for c in ordered}
+
+            batch_cols = {}
+            for hname in helper_cols:
+                if hname in result:
+                    batch_cols[hname] = result[hname]
+                elif hname in self._mono_col_specs:
+                    arr, _, is_mixin = self._mono_col_specs[hname]
+                    sliced = arr[idx]
+                    batch_cols[hname] = np.asarray(sliced) if is_mixin else sliced
+
+            feature_specs = self._load_features_for_rows(
+                self._mono_file_index[idx],
+                self._mono_table_index[idx],
+                self._mono_tel_type_id[idx],
+                self._mono_tel_id[idx],
+                active_mask=None,
+                batch_cols=batch_cols,
+            )
+            if columns is None:
+                items = list(result.items())
+                for name, arr, insert_idx in feature_specs:
+                    items.insert(min(insert_idx, len(items)), (name, arr))
+                return dict(items)
+            for name, arr, _ in feature_specs:
+                if name in requested_features:
+                    result[name] = arr
+            return {c: result[c] for c in col_list}
+
+        if self.mode == "stereo":
+            ev_idx = np.atleast_1d(np.asarray(batch_indices, dtype=np.intp))
+            b_size = len(ev_idx)
+            n_tels = self._stereo_n_tels
+            if columns is None:
+                col_names = self._stereo_col_names
+                requested_features = None
+                need_features = True
+            else:
+                col_list = list(columns)
+                requested_features = {c for c in col_list if c in feature_names}
+                need_features = bool(requested_features)
+                col_names = [c for c in col_list if c not in feature_names]
+                for name in col_names:
+                    if name not in self._stereo_col_specs:
+                        raise KeyError(name)
+
+            result = {}
+            for name in col_names:
+                kind, arr, _, is_mixin = self._stereo_col_specs[name]
+                if kind == "event":
+                    sliced = arr[ev_idx]
+                    result[name] = np.asarray(sliced) if is_mixin else sliced
+                elif kind == "slot_const":
+                    result[name] = np.broadcast_to(
+                        arr[None, :], (b_size, n_tels)
+                    ).copy()
+                else:
+                    result[name] = arr[ev_idx]
+
+            if not need_features:
+                return result
+
+            if (
+                type(self)._load_features_for_rows
+                is DLDataReader._load_features_for_rows
+            ):
+                tbl = self.generate_stereo_batch(ev_idx)
+                for feat_name in feature_names:
+                    if feat_name in tbl.colnames and (
+                        requested_features is None or feat_name in requested_features
+                    ):
+                        arr = np.asarray(tbl[feat_name].data)
+                        result[feat_name] = arr.reshape(b_size, n_tels, *arr.shape[1:])
+                ordered = (
+                    [c for c in tbl.colnames if c in result]
+                    if columns is None
+                    else col_list
+                )
+                return {c: result[c] for c in ordered}
+
+            file_idx_flat = np.repeat(self._stereo_file_index[ev_idx], n_tels)
+            table_idx_flat = self._stereo_table_index[ev_idx].reshape(-1)
+            tel_type_flat = np.tile(self._stereo_slot_tel_type_id, b_size)
+            tel_id_flat = np.tile(self._stereo_slot_tel_id, b_size)
+            active_mask = table_idx_flat >= 0
+
+            obs_arr = (
+                result["obs_id"]
+                if "obs_id" in result
+                else self._stereo_col_specs["obs_id"][1][ev_idx]
+            )
+            evt_arr = (
+                result["event_id"]
+                if "event_id" in result
+                else self._stereo_col_specs["event_id"][1][ev_idx]
+            )
+            batch_cols = {
+                "obs_id": np.repeat(obs_arr, n_tels),
+                "event_id": np.repeat(evt_arr, n_tels),
+            }
+            for hname in ("window_start", "trigger_mask", "sector_index"):
+                if hname in self._stereo_col_specs:
+                    kind, harr, _, _ = self._stereo_col_specs[hname]
+                    if kind == "event":
+                        batch_cols[hname] = np.repeat(harr[ev_idx], n_tels)
+                    else:
+                        batch_cols[hname] = harr[ev_idx].reshape(
+                            b_size * n_tels, *harr.shape[2:]
+                        )
+
+            feature_specs = self._load_features_for_rows(
+                file_idx_flat,
+                table_idx_flat,
+                tel_type_flat,
+                tel_id_flat,
+                active_mask=active_mask,
+                batch_cols=batch_cols,
+            )
+            if columns is None:
+                items = list(result.items())
+                for name, arr, insert_idx in feature_specs:
+                    reshaped = arr.reshape(b_size, n_tels, *arr.shape[1:])
+                    items.insert(min(insert_idx, len(items)), (name, reshaped))
+                return dict(items)
+            for name, arr, _ in feature_specs:
+                if name in requested_features:
+                    result[name] = arr.reshape(b_size, n_tels, *arr.shape[1:])
+            return {c: result[c] for c in col_list}
+
+        raise ValueError(f"Unsupported mode: '{self.mode}'.")
 
     @abstractmethod
     def _process_example_identifiers(self, example_identifiers) -> Table:
@@ -1283,7 +1907,6 @@ class DLDataReader(Component):
         It is called once all files are read and before the examples are sorted.
         Subclasses that do not need it return the example identifiers unchanged.
         """
-        pass
 
     @abstractmethod
     def _append_features(self, batch) -> Table:

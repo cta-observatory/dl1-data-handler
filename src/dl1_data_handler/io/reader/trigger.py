@@ -5,16 +5,16 @@ This module defines the ``DLDataReader`` subclass ``DLTriggerReader`` that hold 
 __all__ = [
     "DLTriggerReader",
     "apply_digital_sum",
-    "quantised_per_flower",
     "get_window_start",
+    "quantised_per_flower",
 ]
 
 import os
-import threading
 
 import numpy as np
 import tables
 from astropy.table import (
+    Column,
     Table,
     join,
     vstack,
@@ -29,9 +29,16 @@ from ctapipe.core.traits import (
 from ctapipe.io import read_table
 from ctapipe.io.datalevels import DataLevel
 
-from dl1_data_handler.io.reader.waveform import DLWaveformReader, get_unmapped_waveform
-
-lock = threading.Lock()
+from dl1_data_handler.io.reader.base import (
+    HDF5_LOCK as lock,
+)
+from dl1_data_handler.io.reader.base import (
+    _group_by_file_and_tel,
+)
+from dl1_data_handler.io.reader.waveform import (
+    DLWaveformReader,
+    get_unmapped_waveforms_batch,
+)
 
 
 def apply_digital_sum(waveform, mapper, l1_settings):
@@ -242,7 +249,7 @@ class DLTriggerReader(DLWaveformReader):
     def __init__(
         self,
         input_url_signal,
-        input_url_background=[],
+        input_url_background=None,
         config=None,
         parent=None,
         **kwargs,
@@ -256,6 +263,7 @@ class DLTriggerReader(DLWaveformReader):
             parent=parent,
             **kwargs,
         )
+        self._r0_nodes = {}
         mapper = self.image_mappers[self.cam_name]
 
         # With a trigger window the complete readout is loaded and cropped afterwards.
@@ -452,7 +460,10 @@ class DLTriggerReader(DLWaveformReader):
         for trigger_file in self.input_trigger_files:
             with tables.open_file(trigger_file, mode="r") as h5file:
                 attrs = h5file.get_node("/table")._v_attrs
-                input_name = attrs["input_file"] if "input_file" in attrs else None
+                try:
+                    input_name = attrs["input_file"]
+                except KeyError:
+                    input_name = None
                 if need_mask:
                     if "trigger_mask_shape" not in attrs:
                         raise ValueError(
@@ -537,19 +548,19 @@ class DLTriggerReader(DLWaveformReader):
                 rows = np.nonzero((file_index == file_idx) & (tel_ids == tel_id))[0]
                 # Read the rows sorted by table index (faster), and store them back in place
                 rows = rows[np.argsort(table_index[rows])]
-                with lock:
-                    node = self.files[
-                        filenames[file_idx]
-                    ].root.simulation.event.telescope.images._f_get_child(
-                        f"tel_{tel_id:03d}"
-                    )
-                    for start in range(0, len(rows), chunk_size):
-                        chunk = rows[start : start + chunk_size]
+                for start in range(0, len(rows), chunk_size):
+                    chunk = rows[start : start + chunk_size]
+                    with lock:
+                        node = self.files[
+                            filenames[file_idx]
+                        ].root.simulation.event.telescope.images._f_get_child(
+                            f"tel_{tel_id:03d}"
+                        )
                         values = node.read_coordinates(table_index[chunk], field=field)
-                        if field == "true_image_sum":
-                            cpe[chunk] = values
-                        else:
-                            cpe[chunk] = values.astype(np.int64) @ sectors
+                    if field == "true_image_sum":
+                        cpe[chunk] = values
+                    else:
+                        cpe[chunk] = values.astype(np.int64) @ sectors
         return cpe
 
     def _unpack_masks(self, packed):
@@ -605,9 +616,13 @@ class DLTriggerReader(DLWaveformReader):
         """
         mapper = self.image_mappers[self.cam_name]
 
-        # L1 digital sum (always on the complete camera)
-        if self.output_type != "waveform":
+        # L1 digital sum (always on the complete camera); skip if mask_from_file makes it unused
+        need_l1 = self.output_type == "flower_quantised" or (
+            self.output_type != "waveform" and file_mask is None
+        )
+        if need_l1:
             l1_mask, flower_sums = apply_digital_sum(waveform, mapper, self.l1_settings)
+        if self.output_type != "waveform":
             mask = file_mask if file_mask is not None else l1_mask
 
         if self.output_type == "flower_quantised":
@@ -649,55 +664,115 @@ class DLTriggerReader(DLWaveformReader):
             features = features[..., np.newaxis]
         return features
 
+    def _get_r0_node(self, file_idx: int, tel_id: int):
+        key = (file_idx, tel_id)
+        node = self._r0_nodes.get(key)
+        if node is None:
+            node = self._file_handles[file_idx].root.r0.event.telescope._f_get_child(
+                f"tel_{tel_id:03d}"
+            )
+            self._r0_nodes[key] = node
+        return node
+
+    def _load_features_for_rows(
+        self,
+        file_indices: np.ndarray,
+        table_indices: np.ndarray,
+        tel_type_ids: np.ndarray,
+        tel_ids: np.ndarray,
+        active_mask: np.ndarray | None = None,
+        batch_cols: dict | None = None,
+    ) -> list[tuple[str, np.ndarray, int]]:
+        """Load R0 waveforms in grouped HDF5 reads and build trigger features."""
+        n_total = len(file_indices)
+        if n_total == 0:
+            return [("features", np.empty((0, *self.input_shape), dtype=np.int64), 8)]
+
+        mapper = self.image_mappers[self.cam_name]
+        wvfs_all = np.empty(
+            (n_total, mapper.n_pixels, self.waveform_settings["seq_length"]),
+            dtype=np.int64,
+        )
+
+        for file_idx, tel_id, sorted_tidx, batch_pos in _group_by_file_and_tel(
+            file_indices, tel_ids, table_indices, active_mask=active_mask
+        ):
+            with lock:
+                node = self._get_r0_node(file_idx, tel_id)
+                rows = node.read_coordinates(sorted_tidx)
+            ws = self._waveform_settings_map.get(
+                (file_idx, tel_id), self.waveform_settings
+            )
+            wvfs_all[batch_pos] = get_unmapped_waveforms_batch(
+                rows, ws, mapper.geometry
+            ).astype(np.int64)
+
+        window_starts = (
+            batch_cols.get("window_start")
+            if batch_cols is not None and self.trigger_window is not None
+            else None
+        )
+        trigger_masks = (
+            batch_cols.get("trigger_mask")
+            if batch_cols is not None and self.mask_from_file
+            else None
+        )
+        sector_indices = (
+            batch_cols.get("sector_index")
+            if batch_cols is not None and self.region == "sector"
+            else None
+        )
+
+        features = []
+        for i in range(n_total):
+            waveform = wvfs_all[i]
+            file_mask = None
+            if self.trigger_window is not None:
+                start = int(window_starts[i])
+                stop = start + self.trigger_window
+                waveform = waveform[:, start:stop]
+                if self.mask_from_file:
+                    file_mask = self._unpack_masks(np.asarray(trigger_masks[i]))[
+                        :, start:stop
+                    ]
+            sector = int(sector_indices[i]) if sector_indices is not None else None
+            features.append(self._build_features(waveform, file_mask, sector))
+
+        return [("features", np.asarray(features), 8)]
+
     def _append_features(self, batch) -> Table:
         """
         Append the features of each example to the batch.
 
-        Reads the R0 waveform of each example, crops the trigger window (if
-        ``trigger_window``) and builds the selected ``output_type``.
-
         Parameters
         ----------
         batch : astropy.table.Table
-            Example identifiers of the batch with at least the ``file_index``,
-            ``table_index`` and ``tel_id`` columns, plus ``window_start`` (with trigger
-            files), ``trigger_mask`` (with ``mask_from_file``) and ``sector_index``
-            (with ``region="sector"``).
+            Example identifiers of the batch with at least ``file_index``, ``table_index``, and ``tel_id``.
 
         Returns
         -------
         batch : astropy.table.Table
             The input batch with the appended ``features`` column.
         """
-        mapper = self.image_mappers[self.cam_name]
-        filenames = list(self.files)
-        features = []
-        for i, (file_idx, table_idx, tel_id) in enumerate(
-            batch.iterrows("file_index", "table_index", "tel_id")
+        file_indices = np.asarray(batch["file_index"], dtype=np.int64)
+        table_indices = np.asarray(batch["table_index"], dtype=np.int64)
+        tel_type_ids = np.asarray(batch["tel_type_id"], dtype=np.int64)
+        tel_ids = np.asarray(batch["tel_id"], dtype=np.int64)
+        active_mask = None if np.all(table_indices >= 0) else (table_indices >= 0)
+        batch_cols = {
+            c: batch[c].data
+            for c in ("window_start", "trigger_mask", "sector_index")
+            if c in batch.colnames
+        }
+        for name, arr, insert_idx in self._load_features_for_rows(
+            file_indices,
+            table_indices,
+            tel_type_ids,
+            tel_ids,
+            active_mask=active_mask,
+            batch_cols=batch_cols,
         ):
-            with lock:
-                child = self.files[
-                    filenames[file_idx]
-                ].root.r0.event.telescope._f_get_child(f"tel_{tel_id:03d}")
-                waveform = get_unmapped_waveform(
-                    child[table_idx], self.waveform_settings, mapper.geometry
-                )
-            waveform = waveform.astype(np.int64)
-
-            file_mask = None
-            if self.trigger_window is not None:
-                start = batch["window_start"][i]
-                stop = start + self.trigger_window
-                waveform = waveform[:, start:stop]
-                if self.mask_from_file:
-                    file_mask = self._unpack_masks(
-                        np.asarray(batch["trigger_mask"][i])
-                    )[:, start:stop]
-
-            sector = batch["sector_index"][i] if self.region == "sector" else None
-            features.append(self._build_features(waveform, file_mask, sector))
-
-        batch.add_column(features, name="features", index=8)
+            batch.add_column(Column(arr, name=name, copy=False), index=insert_idx)
         return batch
 
 
