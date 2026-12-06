@@ -20,6 +20,8 @@ class SquareMapper(ImageMapper):
     mapping is sufficient for converting pixel data.for square pixel cameras
     """
 
+    _compute_default_oversampling_shape = False
+
     def __init__(
         self,
         geometry,
@@ -40,15 +42,17 @@ class SquareMapper(ImageMapper):
             )
 
         # Set shape of the image for the square camera
-        self.image_shape //= 2
+        self.image_shape = max(len(self.x_ticks), len(self.y_ticks))
         self.internal_shape = self.image_shape
 
-        # Create square grid
-        input_grid, output_grid = self._get_square_grid()
-        # Calculate the mapping table
-        self.mapping_table = super()._generate_nearestneighbor_table(
-            input_grid, output_grid, pixel_weight=1.0
-        )
+        if not self._try_load_cached_mapping():
+            # Create square grid
+            input_grid, output_grid = self._get_square_grid()
+            # Calculate the mapping table
+            self.mapping_table = super()._generate_nearestneighbor_table(
+                input_grid, output_grid, pixel_weight=1.0
+            )
+            self._save_cached_mapping()
 
     def _get_square_grid(
         self,
