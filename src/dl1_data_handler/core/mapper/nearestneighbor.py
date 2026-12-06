@@ -56,9 +56,12 @@ class NearestNeighborMapper(ImageMapper):
         if self.interpolation_image_shape is not None:
             self.image_shape = self.interpolation_image_shape
         self.internal_shape = self.image_shape + self.internal_pad * 2
-        # Creating the hexagonal and the output grid for the conversion methods.
-        input_grid, output_grid = super()._get_grids_for_interpolation()
-        # Calculate the mapping table
-        self.mapping_table = super()._generate_nearestneighbor_table(
-            input_grid, output_grid, pixel_weight=1.0
-        )
+        cache_extra = (int(self.image_shape),)
+        if not self._try_load_cached_mapping(cache_extra):
+            # Creating the hexagonal and the output grid for the conversion methods.
+            input_grid, output_grid = super()._get_grids_for_interpolation()
+            # Calculate the mapping table
+            self.mapping_table = super()._generate_nearestneighbor_table(
+                input_grid, output_grid, pixel_weight=1.0
+            )
+            self._save_cached_mapping(cache_extra)

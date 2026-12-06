@@ -6,6 +6,7 @@ import numpy as np
 from ctapipe.core.traits import Int
 from ctapipe.instrument.camera import PixelShape
 from scipy import spatial
+from scipy.sparse import coo_matrix
 
 from dl1_data_handler.core.mapper.image import ImageMapper
 
@@ -60,27 +61,50 @@ class BilinearMapper(ImageMapper):
         if self.interpolation_image_shape is not None:
             self.image_shape = self.interpolation_image_shape
         self.internal_shape = self.image_shape + self.internal_pad * 2
-        # Creating the hexagonal and the output grid for the conversion methods.
-        input_grid, output_grid = super()._get_grids_for_interpolation()
-        # Calculate the mapping table
-        self.mapping_table = self._generate_table(input_grid, output_grid)
+        cache_extra = (int(self.image_shape),)
+        if not self._try_load_cached_mapping(cache_extra):
+            # Creating the hexagonal and the output grid for the conversion methods.
+            input_grid, output_grid = super()._get_grids_for_interpolation()
+            # Calculate the mapping table
+            self.mapping_table = self._generate_table(input_grid, output_grid)
+            self._save_cached_mapping(cache_extra)
 
     def _generate_table(self, input_grid, output_grid):
         # Drawing Delaunay triangulation on the hex grid
         tri = spatial.Delaunay(input_grid)
-        corner_indexes = tri.simplices[tri.find_simplex(output_grid)]
+        simplices = tri.find_simplex(output_grid)
+        in_hull = simplices >= 0
+        corner_indexes = tri.simplices[np.where(in_hull, simplices, 0)]
         corner_points = input_grid[corner_indexes]
         weights = super()._get_weights(corner_points, output_grid)
-        weights = weights.reshape(self.internal_shape, self.internal_shape, -1)
+        weights[~in_hull] = 0.0
+        norm_factor = float(weights[corner_indexes < self.n_pixels].sum()) / float(
+            self.n_pixels
+        )
+        weights = weights.reshape(self.internal_shape, self.internal_shape, 3)
         corner_indexes = corner_indexes.reshape(
-            self.internal_shape, self.internal_shape, -1
+            self.internal_shape, self.internal_shape, 3
         )
-        # Construct the mapping matrix from the calculated weights
-        mapping_matrix = np.zeros(
-            (input_grid.shape[0], self.internal_shape, self.internal_shape),
+        pad = self.internal_pad
+        weights = np.flip(
+            weights[
+                pad : self.internal_shape - pad, pad : self.internal_shape - pad, :
+            ],
+            axis=0,
+        )
+        corner_indexes = np.flip(
+            corner_indexes[
+                pad : self.internal_shape - pad, pad : self.internal_shape - pad, :
+            ],
+            axis=0,
+        )
+        h = self.image_shape
+        in_rows = corner_indexes.ravel()
+        out_cols = np.repeat(np.arange(h * h, dtype=np.int32), 3)
+        w = (weights / np.float32(norm_factor)).ravel()
+        valid = (in_rows >= 0) & (in_rows < self.n_pixels)
+        return coo_matrix(
+            (w[valid], (in_rows[valid], out_cols[valid])),
+            shape=(self.n_pixels, h * h),
             dtype=np.float32,
-        )
-        for j in range(self.internal_shape):
-            for i in range(self.internal_shape):
-                mapping_matrix[corner_indexes[j, i], j, i] = weights[j, i]
-        return super()._get_sparse_mapping_matrix(mapping_matrix, normalize=True)
+        ).tocsr()

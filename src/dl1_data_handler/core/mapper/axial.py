@@ -23,6 +23,8 @@ class AxialMapper(ImageMapper):
     transformations are required for mapping pixel data.
     """
 
+    _compute_default_oversampling_shape = False
+
     set_index_matrix = Bool(
         default_value=False,
         help=(
@@ -50,25 +52,26 @@ class AxialMapper(ImageMapper):
             raise ValueError(
                 f"AxialMapper is only available for hexagonal pixel cameras. Pixel type of the selected camera is '{geometry.pix_type}'."
             )
-        # Creating the hexagonal and the output grid for the conversion methods.
-        (
-            input_grid,
-            output_grid,
-        ) = self._get_grids()
-        # Set shape and padding for the axial addressing method
-        self.internal_shape = self.image_shape
-        # Calculate the mapping table
-        self.mapping_table = super()._generate_nearestneighbor_table(
-            input_grid, output_grid, pixel_weight=1.0
-        )
-        # Calculate and store the index matrix for the 'IndexedConv' package
-        if self.set_index_matrix:
-            tree = spatial.cKDTree(input_grid)
-            nn_index = np.reshape(
-                tree.query(output_grid)[1], (self.internal_shape, self.internal_shape)
+        cache_extra = (bool(self.set_index_matrix),)
+        if not self._try_load_cached_mapping(cache_extra):
+            # Creating the hexagonal and the output grid for the conversion methods.
+            input_grid, output_grid = self._get_grids()
+            # Set shape and padding for the axial addressing method
+            self.internal_shape = self.image_shape
+            # Calculate the mapping table
+            self.mapping_table = super()._generate_nearestneighbor_table(
+                input_grid, output_grid, pixel_weight=1.0
             )
-            nn_index[nn_index >= self.n_pixels] = -1
-            self.index_matrix = np.flip(nn_index, axis=0)
+            # Calculate and store the index matrix for the 'IndexedConv' package
+            if self.set_index_matrix:
+                tree = spatial.cKDTree(input_grid)
+                nn_index = np.reshape(
+                    tree.query(output_grid)[1],
+                    (self.internal_shape, self.internal_shape),
+                )
+                nn_index[nn_index >= self.n_pixels] = -1
+                self.index_matrix = np.flip(nn_index, axis=0)
+            self._save_cached_mapping(cache_extra)
 
     def _get_grids(
         self,
@@ -80,12 +83,17 @@ class AxialMapper(ImageMapper):
         :return: two 2D numpy arrays (hexagonal grid and squared output grid)
         """
 
-        # Check orientation of the hexagonal pixels
-        first_ticks, first_pos, second_ticks, second_pos = (
-            (self.x_ticks, self.pix_x, self.y_ticks, self.pix_y)
-            if len(self.x_ticks) < len(self.y_ticks)
-            else (self.y_ticks, self.pix_y, self.x_ticks, self.pix_x)
-        )
+        # Check orientation of the hexagonal pixels (copy to avoid mutating self.* attrs)
+        if len(self.x_ticks) < len(self.y_ticks):
+            first_ticks = list(self.x_ticks)
+            first_pos = self.pix_x.copy()
+            second_ticks = list(self.y_ticks)
+            second_pos = self.pix_y.copy()
+        else:
+            first_ticks = list(self.y_ticks)
+            first_pos = self.pix_y.copy()
+            second_ticks = list(self.x_ticks)
+            second_pos = self.pix_x.copy()
 
         dist_first = np.around(
             abs(first_ticks[0] - first_ticks[1]),

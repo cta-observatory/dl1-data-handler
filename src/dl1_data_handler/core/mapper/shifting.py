@@ -21,6 +21,8 @@ class ShiftingMapper(ImageMapper):
     transformation is sufficient for mapping hexagonal pixel data.
     """
 
+    _compute_default_oversampling_shape = False
+
     def __init__(
         self,
         geometry,
@@ -40,14 +42,16 @@ class ShiftingMapper(ImageMapper):
                 f"ShiftingMapper is only available for hexagonal pixel cameras. Pixel type of the selected camera is '{geometry.pix_type}'."
             )
 
-        # Creating the hexagonal and the output grid for the conversion methods.
-        input_grid, output_grid = self._get_grids()
-        # Set shape for the axial addressing method
-        self.internal_shape = self.image_shape
-        # Calculate the mapping table
-        self.mapping_table = super()._generate_nearestneighbor_table(
-            input_grid, output_grid, pixel_weight=1.0
-        )
+        if not self._try_load_cached_mapping():
+            # Creating the hexagonal and the output grid for the conversion methods.
+            input_grid, output_grid = self._get_grids()
+            # Set shape for the axial addressing method
+            self.internal_shape = self.image_shape
+            # Calculate the mapping table
+            self.mapping_table = super()._generate_nearestneighbor_table(
+                input_grid, output_grid, pixel_weight=1.0
+            )
+            self._save_cached_mapping()
 
     def _get_grids(
         self,
@@ -59,17 +63,22 @@ class ShiftingMapper(ImageMapper):
         :return: two 2D numpy arrays (hexagonal grid and squared output grid)
         """
 
-        # Check orientation of the hexagonal pixels
-        first_ticks, first_pos, second_ticks, second_pos = (
-            (self.x_ticks, self.pix_x, self.y_ticks, self.pix_y)
-            if len(self.x_ticks) < len(self.y_ticks)
-            else (self.y_ticks, self.pix_y, self.x_ticks, self.pix_x)
-        )
+        # Check orientation of the hexagonal pixels (copy to avoid mutating self.* attrs)
+        if len(self.x_ticks) < len(self.y_ticks):
+            first_ticks = list(self.x_ticks)
+            first_pos = self.pix_x.copy()
+            second_ticks = list(self.y_ticks)
+            second_pos = self.pix_y.copy()
+        else:
+            first_ticks = list(self.y_ticks)
+            first_pos = self.pix_y.copy()
+            second_ticks = list(self.x_ticks)
+            second_pos = self.pix_x.copy()
         # Create the virtual pixels outside of the camera with hexagonal pixels
         (
             first_pos,
             second_pos,
-            dist_first,
+            _dist_first,
             dist_second,
         ) = super()._create_virtual_hex_pixels(
             first_ticks, second_ticks, first_pos, second_pos

@@ -6,6 +6,7 @@ import numpy as np
 from ctapipe.core.traits import Int
 from ctapipe.instrument.camera import PixelShape
 from scipy import spatial
+from scipy.sparse import coo_matrix
 
 from dl1_data_handler.core.mapper.image import ImageMapper
 
@@ -60,10 +61,13 @@ class BicubicMapper(ImageMapper):
             self.image_shape = self.interpolation_image_shape
         self.internal_shape = self.image_shape + self.internal_pad * 2
 
-        # Creating the hexagonal and the output grid for the conversion methods.
-        input_grid, output_grid = super()._get_grids_for_interpolation()
-        # Calculate the mapping table
-        self.mapping_table = self._generate_table(input_grid, output_grid)
+        cache_extra = (int(self.image_shape),)
+        if not self._try_load_cached_mapping(cache_extra):
+            # Creating the hexagonal and the output grid for the conversion methods.
+            input_grid, output_grid = super()._get_grids_for_interpolation()
+            # Calculate the mapping table
+            self.mapping_table = self._generate_table(input_grid, output_grid)
+            self._save_cached_mapping(cache_extra)
 
     def _generate_table(self, input_grid, output_grid):
         #
@@ -87,112 +91,89 @@ class BicubicMapper(ImageMapper):
         # Drawing Delaunay triangulation on the hex grid
         tri = spatial.Delaunay(input_grid)
 
-        # Get all relevant simplex indices
+        # Precompute for every simplex s and neighbor edge k the vertex of tri.neighbors[s, k]
+        # opposite to the shared edge with s.
+        n_simplices = tri.simplices.shape[0]
+        opp_vertex = np.full((n_simplices, 3), -1, dtype=np.int64)
+        for k in range(3):
+            nb = tri.neighbors[:, k]
+            s_valid = np.flatnonzero(nb >= 0)
+            nb_verts = tri.simplices[nb[s_valid]]
+            s_verts = tri.simplices[s_valid]
+            is_opp = (nb_verts[:, :, None] != s_verts[:, None, :]).all(axis=2)
+            opp_vertex[s_valid, k] = nb_verts[is_opp]
+
+        # Map internal flat index -> final cropped & vertically flipped column index
+        pad = self.internal_pad
+        h = self.image_shape
+        y_int, x_int = np.divmod(
+            np.arange(self.internal_shape * self.internal_shape), self.internal_shape
+        )
+        in_crop = (
+            (y_int >= pad)
+            & (y_int < self.internal_shape - pad)
+            & (x_int >= pad)
+            & (x_int < self.internal_shape - pad)
+        )
+        y_crop = (h - 1) - (y_int - pad)
+        x_crop = x_int - pad
+        out_col_map = np.where(in_crop, y_crop * h + x_crop, -1)
+
         simplex_index = tri.find_simplex(output_grid)
-        simplex_index_NN = tri.neighbors[simplex_index]
-        simplex_index_2NN = tri.neighbors[simplex_index_NN]
-        table_simplex = tri.simplices[simplex_index]
-
-        # NN
-        weights_NN = []
-        simplexes_NN = []
-        for i in np.arange(simplex_index.shape[0]):
-            if -1 in simplex_index_NN[i] or all(
-                ind >= self.n_pixels for ind in table_simplex[i]
-            ):
-                w = np.array([0, 0, 0])
-                weights_NN.append(w)
-                corner_simplexes_2NN = np.array([-1, -1, -1])
-                simplexes_NN.append(corner_simplexes_2NN)
-            else:
-                corner_points_NN, corner_simplexes_NN = self._get_triangle(
-                    tri, input_grid, simplex_index_NN[i], table_simplex[i]
-                )
-                target = output_grid[i]
-                target = np.expand_dims(target, axis=0)
-                w = super()._get_weights(corner_points_NN, target)
-                w = np.squeeze(w, axis=0)
-                weights_NN.append(w)
-                simplexes_NN.append(corner_simplexes_NN)
-
-        weights_NN = np.array(weights_NN)
-        simplexes_NN = np.array(simplexes_NN)
-
-        # 2NN
-        weights_2NN = []
-        simplexes_2NN = []
-        for i in np.arange(3):
-            weights = []
-            simplexes = []
-            for j in np.arange(simplex_index.shape[0]):
-                table_simplex_NN = tri.simplices[simplex_index_NN[j][i]]
-                if (
-                    -1 in simplex_index_2NN[j][i]
-                    or -1 in simplex_index_NN[j]
-                    or all(ind >= self.n_pixels for ind in table_simplex_NN)
-                ):
-                    w = np.array([0, 0, 0])
-                    weights.append(w)
-                    corner_simplexes_2NN = np.array([-1, -1, -1])
-                    simplexes.append(corner_simplexes_2NN)
-                else:
-                    corner_points_2NN, corner_simplexes_2NN = self._get_triangle(
-                        tri, input_grid, simplex_index_2NN[j][i], table_simplex_NN
-                    )
-                    target = output_grid[j]
-                    target = np.expand_dims(target, axis=0)
-                    w = super()._get_weights(corner_points_2NN, target)
-                    w = np.squeeze(w, axis=0)
-                    weights.append(w)
-                    simplexes.append(corner_simplexes_2NN)
-
-            weights = np.array(weights)
-            simplexes = np.array(simplexes)
-            weights_2NN.append(weights)
-            simplexes_2NN.append(simplexes)
-
-        weights_2NN.append(weights_NN)
-        simplexes_2NN.append(simplexes_NN)
-        weights_2NN = np.array(weights_2NN)
-        simplexes_2NN = np.array(simplexes_2NN)
-        weights = np.reshape(
-            weights_2NN,
-            (
-                weights_2NN.shape[0],
-                self.internal_shape,
-                self.internal_shape,
-                weights_2NN.shape[2],
-            ),
+        safe_s = np.maximum(simplex_index, 0)
+        simplex_index_nn = np.where(
+            simplex_index[:, None] >= 0, tri.neighbors[safe_s], -1
         )
-        corner_indexes = np.reshape(
-            simplexes_2NN,
-            (
-                simplexes_2NN.shape[0],
-                self.internal_shape,
-                self.internal_shape,
-                simplexes_2NN.shape[2],
-            ),
+        table_simplex = tri.simplices[safe_s]
+        has_valid_nn_neighbors = (
+            in_crop & (simplex_index >= 0) & (simplex_index_nn >= 0).all(axis=1)
         )
-        # Construct the mapping matrix from the calculated weights
-        mapping_matrix = np.zeros(
-            (input_grid.shape[0], self.internal_shape, self.internal_shape),
+
+        rows_parts, cols_parts, vals_parts = [], [], []
+
+        # NN big triangle
+        valid_nn = has_valid_nn_neighbors & (table_simplex < self.n_pixels).any(axis=1)
+        if np.any(valid_nn):
+            c_nn = opp_vertex[simplex_index[valid_nn]]
+            w_nn = super()._get_weights(
+                input_grid[c_nn], output_grid[valid_nn]
+            ) / np.float32(4.0)
+            rows_parts.append(c_nn.ravel())
+            cols_parts.append(np.repeat(out_col_map[valid_nn], 3))
+            vals_parts.append(w_nn.ravel())
+
+        # Three 2NN big triangles
+        for i in range(3):
+            s_nn_i = simplex_index_nn[:, i]
+            safe_nn = np.maximum(s_nn_i, 0)
+            s_2nn_i = np.where(s_nn_i[:, None] >= 0, tri.neighbors[safe_nn], -1)
+            t_nn_i = tri.simplices[safe_nn]
+            valid_2nn = (
+                has_valid_nn_neighbors
+                & (s_2nn_i >= 0).all(axis=1)
+                & (t_nn_i < self.n_pixels).any(axis=1)
+            )
+            if np.any(valid_2nn):
+                c_2nn = opp_vertex[s_nn_i[valid_2nn]]
+                w_2nn = super()._get_weights(
+                    input_grid[c_2nn], output_grid[valid_2nn]
+                ) / np.float32(4.0)
+                rows_parts.append(c_2nn.ravel())
+                cols_parts.append(np.repeat(out_col_map[valid_2nn], 3))
+                vals_parts.append(w_2nn.ravel())
+
+        if not rows_parts:
+            return coo_matrix((self.n_pixels, h * h), dtype=np.float32).tocsr()
+
+        all_rows = np.concatenate(rows_parts)
+        all_cols = np.concatenate(cols_parts)
+        all_vals = np.concatenate(vals_parts)
+        keep = (all_rows >= 0) & (all_rows < self.n_pixels)
+        return coo_matrix(
+            (all_vals[keep], (all_rows[keep], all_cols[keep])),
+            shape=(self.n_pixels, h * h),
             dtype=np.float32,
-        )
-        for i in range(4):
-            for j in range(self.internal_shape):
-                for k in range(self.internal_shape):
-                    for corner in range(weights.shape[3]):
-                        index = (
-                            corner_indexes[i][k][j][corner]
-                            if weights.shape[3] == 3
-                            else corner_indexes[k][j][i][corner]
-                        )
-                        mapping_matrix[index][k][j] = (
-                            weights[i][k][j][corner] / 4
-                            if weights.shape[3] == 3
-                            else weights[k][j][i][corner] / 4
-                        )
-        return super()._get_sparse_mapping_matrix(mapping_matrix)
+        ).tocsr()
 
     def _get_triangle(self, tri, hex_grid, simplex_index_NN, table_simplex):
         """
