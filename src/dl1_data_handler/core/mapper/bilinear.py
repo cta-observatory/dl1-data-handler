@@ -75,8 +75,7 @@ class BilinearMapper(ImageMapper):
         simplices = tri.find_simplex(output_grid)
         in_hull = simplices >= 0
         corner_indexes = tri.simplices[np.where(in_hull, simplices, 0)]
-        corner_points = input_grid[corner_indexes]
-        weights = super()._get_weights(corner_points, output_grid)
+        weights = super()._get_weights(input_grid[corner_indexes], output_grid)
         weights[~in_hull] = 0.0
         norm_factor = float(weights[corner_indexes < self.n_pixels].sum()) / float(
             self.n_pixels
