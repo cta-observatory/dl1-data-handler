@@ -279,7 +279,7 @@ class ImageMapper(ABC, Component):
                 )
             else:
                 out[:, self._gather_out_cols, :] = gathered
-            images = out.reshape(B, H, H, C)
+            images = out.reshape((B, H, H, C))
             return images[0] if single_image else images
 
         raw_bcp = np.ascontiguousarray(raw_vectors.transpose(0, 2, 1), dtype=np.float32)
@@ -316,9 +316,9 @@ class ImageMapper(ABC, Component):
                 out[:, self._gather_out_cols] = src * np.float32(self._gather_weight)
             else:
                 out[:, self._gather_out_cols] = src
-            y = out.reshape(B, C, H, H)
+            y = out.reshape((B, C, H, H))
         else:
-            y = (raw_bcp.reshape(B * C, P) @ self.mapping_table).reshape(B, C, H, H)
+            y = (raw_bcp.reshape(B * C, P) @ self.mapping_table).reshape((B, C, H, H))
 
         if channel_order == "channels_first":
             return y
